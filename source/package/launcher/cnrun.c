@@ -43,6 +43,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sys/prctl.h>
 #include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
@@ -1869,8 +1870,14 @@ int main(int argc, char **argv) {
   int term_seen = 0;
   struct timespec quit_t = {0, 0}; int quit_step = 0;  // 1 = SIGTERM sent, 2 = SIGKILL sent
   pid_t toast_pid = -1;
+  pid_t launcher = getpid();
   pid_t child = fork();
   if (child == 0) {
+    // The browser ends with the launcher (a crash or a kill). Left running, it has no window (LSM shows only the
+    // launched app's process tree) but keeps the profile, and every next start of the app ends within seconds:
+    // run.sh removes the profile's Singleton files, so the new Chrome opens a profile that is still in use.
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    if (getppid() != launcher) _exit(127);  // the launcher ended before prctl()
     if (ls >= 0) close(ls);
     char **av = calloc(argc + 3, sizeof *av);
     av[0] = "sh"; av[1] = script; for (int i = 1; i < argc; i++) av[i + 1] = argv[i];
