@@ -142,13 +142,16 @@ Reported working by testers:
 How fast it is depends a lot on the model. If you try it on another TV, please report it with the TV compatibility
 issue template, whether it works or not.
 
-## New in 1.1.27
+## New in 1.1.28
 
 - Dolby Digital and Dolby Digital Plus (AC-3, E-AC-3) sound, 5.1 included, on webOS 5 and newer (#51). It goes to
   the TV's own decoder, so a sound bar or receiver on (e)ARC or optical gets it as the TV's sound settings say. Sites
   that offer a Dolby track now pick it, and video files with Dolby sound play with sound.
 - HDR video on HDR TVs, webOS 5 and newer (#51). Sites now see an HDR screen, YouTube offers its HDR formats, and the
   TV switches to HDR10 or HLG for HDR video.
+- If the browser's launcher crashes or is killed, the browser now closes with it. Before, it kept running without a
+  window, and the app wouldn't open again until the TV restarted (thanks
+  [@anthonyLieures](https://github.com/anthonyLieures), #53).
 
 ## New in 1.1.26
 
