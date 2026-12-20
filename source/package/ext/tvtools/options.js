@@ -45,6 +45,7 @@
 
   document.getElementById("reset").onclick = function () {
     state.settings = Object.assign({}, TV_DEFAULTS, { disabledSites: [], desktopSites: [] });
+    tvResetMemoryProfile(state.settings);
     tvSave(state.settings).then(render);
   };
 

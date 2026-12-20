@@ -25,7 +25,9 @@
 // NDL order that works on webOS 10: SetWindowId(exported window) BEFORE Init(appId), then
 // Load with video + audio info. Types from webosbrew/webos-userland (Unlicense); LG's library is dlopen()ed.
 #define _GNU_SOURCE
+#define _FILE_OFFSET_BITS 64
 #include <dlfcn.h>
+#include <dirent.h>
 #include <gnu/libc-version.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1740,6 +1742,55 @@ static void on_sig(int s) {
   else got_term = s;
 }
 
+// On webOS 4.4.3 the old loader can abort while creating a thread and
+// loading a library concurrently. Only this exact startup failure is
+// eligible for one retry. Never retry an ordinary status 127 or a crash.
+static int tls_loader_abort(const char *path, const struct stat *before) {
+  static const char reason[] =
+      "Inconsistency detected by ld.so: dl-tls.c: 493: _dl_allocate_tls_init: "
+      "Assertion `listp->slotinfo[cnt].gen <= GL(dl_tls_generation)' failed!";
+  int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+  if (fd < 0) return 0;
+  struct stat st;
+  char buf[4096 + 1];
+  ssize_t n = -1;
+  if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
+      (before->st_ino != st.st_ino || before->st_size != st.st_size ||
+       before->st_mtim.tv_sec != st.st_mtim.tv_sec ||
+       before->st_mtim.tv_nsec != st.st_mtim.tv_nsec)) {
+    off_t offset = st.st_size > 4096 ? st.st_size - 4096 : 0;
+    n = pread(fd, buf, 4096, offset);
+  }
+  close(fd);
+  if (n <= 0) return 0;
+  while (n > 0 && (buf[n-1] == '\n' || buf[n-1] == '\r')) --n;
+  buf[n] = 0;
+  const ssize_t start = n - (ssize_t)(sizeof reason - 1);
+  return start >= 0 && (!start || buf[start-1] == '\n') &&
+         !memcmp(buf + start, reason, sizeof reason - 1);
+}
+
+// run.sh removes stale profile locks. Do not run it again if a browser
+// process survived the loader abort.
+static int browser_gone(const char *app) {
+  char path[720];
+  struct stat chrome, proc;
+  snprintf(path, sizeof path, "%s/browser/chrome", app);
+  if (stat(path, &chrome) != 0) return 0;
+  DIR *dir = opendir("/proc");
+  if (!dir) return 0;
+  struct dirent *d;
+  int gone = 1;
+  while ((d = readdir(dir))) {
+    if (d->d_name[0] < '0' || d->d_name[0] > '9') continue;
+    snprintf(path, sizeof path, "/proc/%s/exe", d->d_name);
+    if (stat(path, &proc) == 0 && proc.st_dev == chrome.st_dev &&
+        proc.st_ino == chrome.st_ino) { gone = 0; break; }
+  }
+  closedir(dir);
+  return gone;
+}
+
 int main(int argc, char **argv) {
   char exe[512] = {0};
   if (readlink("/proc/self/exe", exe, sizeof exe - 1) <= 0) snprintf(exe, sizeof exe, "%s", argv[0]);
@@ -1871,7 +1922,17 @@ int main(int argc, char **argv) {
   struct timespec quit_t = {0, 0}; int quit_step = 0;  // 1 = SIGTERM sent, 2 = SIGKILL sent
   pid_t toast_pid = -1;
   pid_t launcher = getpid();
-  pid_t child = fork();
+  const int old_loader = !strcmp(gnu_get_libc_version(), "2.24");
+  char browser_log[700];
+  snprintf(browser_log, sizeof browser_log, "%s/browser.log", tdir);
+  struct stat previous_log = {0};
+  if (old_loader) stat(browser_log, &previous_log);
+  int retried = 0, media_seen = 0;
+  pid_t ssg = -1;
+  pid_t child;
+start_browser:
+  child = fork();
+  if (child < 0) { L("cannot start browser: %s", strerror(errno)); return 1; }
   if (child == 0) {
     // The browser ends with the launcher (a crash or a kill). Left running, it has no window (LSM shows only the
     // launched app's process tree) but keeps the profile, and every next start of the app ends within seconds:
@@ -1879,15 +1940,16 @@ int main(int argc, char **argv) {
     prctl(PR_SET_PDEATHSIG, SIGKILL);
     if (getppid() != launcher) _exit(127);  // the launcher ended before prctl()
     if (ls >= 0) close(ls);
+    if (retried && setenv("CN_LOADER_RETRY", "1", 1)) _exit(127);
     char **av = calloc(argc + 3, sizeof *av);
+    if (!av) _exit(127);
     av[0] = "sh"; av[1] = script; for (int i = 1; i < argc; i++) av[i + 1] = argv[i];
     execv("/bin/sh", av);
     _exit(127);
   }
   L("chrome wrapper pid %d, media socket %s", (int)child, ls >= 0 ? sock : "(off)");
   // screen saver guard (see screensaver_guard): media.opts "noss" turns it off
-  pid_t ssg = -1;
-  if (!strstr(opts, "noss")) {
+  if (!retried && !strstr(opts, "noss")) {
     ssg = fork();
     if (ssg == 0) { if (ls >= 0) close(ls); screensaver_guard(tdir); _exit(0); }
   }
@@ -1931,12 +1993,24 @@ int main(int argc, char **argv) {
         if (c < 0) continue;
         int slot = -1; for (int i = 0; i < MAXC; i++) if (cl[i].fd < 0) { slot = i; break; }
         if (slot < 0) { close(c); continue; }
+        media_seen = 1;
         cl[slot].fd = c;
       } else if (k == wl_idx) {
         if (wl_display_dispatch(dpy) < 0) { L("wayland connection lost"); stream_close("wayland"); wl_display_disconnect(dpy); dpy = NULL; comp = NULL; foreign = NULL; exported = NULL; window_id[0] = 0; }
       } else {
         client_read(&cl[cmap[k]]);
       }
+    }
+  }
+  if (old_loader && !retried && !media_seen && !term_seen && !quit_t.tv_sec &&
+      !got_term && !got_quit && WIFEXITED(status) && WEXITSTATUS(status) == 127) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if (now.tv_sec - t0.tv_sec < 15 && tls_loader_abort(browser_log, &previous_log) &&
+        browser_gone(ad) && !got_term && !got_quit) {
+      retried = 1;
+      L("webOS loader aborted in _dl_allocate_tls_init, retrying startup once");
+      goto start_browser;
     }
   }
   stream_close("exit");

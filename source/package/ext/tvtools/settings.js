@@ -104,6 +104,13 @@ function tvLoad() {
   });
 }
 
+// The launcher can see the current settings only at the next start. A fresh
+// token distinguishes selecting Auto again from saving an unrelated setting.
+function tvResetMemoryProfile(settings) {
+  settings.memProfile = "auto";
+  settings.memReset = crypto.randomUUID().replace(/-/g, "");
+}
+
 function tvSave(settings) {
   return chrome.storage.local.set({ settings: settings });
 }

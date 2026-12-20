@@ -89,13 +89,8 @@ cd "$T"
 # after a kill: no "restore pages?" bubble
 P=$S/profile/Default/Preferences
 NEWPROF=; [ -f "$P" ] || NEWPROF=1   # Chrome has never run with this profile (used by the handover below)
-# For the memory profile below: whether the last session was killed (Chrome never wrote a clean exit) and when Chrome
-# last wrote its preferences, before the line after this one changes both.
-PREV_KILLED=; PREV_END=
-if [ -f "$P" ]; then
-	grep -q '"exit_type":"Crashed"' "$P" && PREV_KILLED=1
-	PREV_END=$(stat -c %Y "$P" 2>/dev/null || date -r "$P" +%s 2>/dev/null)
-fi
+# The webOS app manager can leave "Crashed" on an ordinary close. It is
+# useful for suppressing the restore bubble, never for inferring memory pressure.
 [ -f "$P" ] && sed -i 's/"exit_type":"Crashed"/"exit_type":"Normal"/; s/"exited_cleanly":false/"exited_cleanly":true/' "$P"
 # The bookmarks bar is on: a new profile starts with that preference, an
 # existing profile gets it once if it never had a bookmark_bar setting.
@@ -297,8 +292,8 @@ if [ -x "$B/chrome" ]; then
 	# Medium plus V8 lite mode and TV Tools' page tweaks (Lite mode before 1.1.35), patch 0079's cleanup after
 	# leaving a large page, the timed cache trim from 250 MB free, and tab unloading after 10 minutes.
 	# TV Tools' "Memory profile" setting picks one, or Auto (default). Auto starts from the TV's total memory and only
-	# moves to a lighter profile, never back by itself: after the last session was killed within 90 s of its start, or
-	# after two starts in a row with less free memory than the profile needs. webOS closes apps below 120 MB free
+	# moves to a lighter profile, never back by itself: after two starts in a row with less free memory than the profile
+	# needs. Choosing Auto in TV Tools saves a new memReset ID, and the next start begins again from total memory. webOS closes apps below 120 MB free
 	# (LaunchThreshold in memorymanager-conf.json: 120 MB in webOS 4.5, 5, 6 and 10.3.2); a start costs about
 	# 125 MB with Chrome's New Tab page and 80 MB with TV Tools' page, plus room for the first site. The state is in
 	# $S/memprofile; choosing Auto again in TV Tools starts over. media.opts "memprofile=full|medium|saver" (tests).
@@ -327,14 +322,22 @@ if [ -x "$B/chrome" ]; then
 	pname() { case "$1" in 0) echo full ;; 1) echo medium ;; *) echo saver ;; esac; }
 	need() { case "$1" in 0) echo 300 ;; 1) echo 220 ;; *) echo 0 ;; esac; }   # MB free a start needs
 	BASE=2; [ "$TOTAL" -ge 1000 ] && BASE=1; [ "$TOTAL" -ge 1700 ] && BASE=0
-	LVL=$(rank "$(mp level)"); WHY=$(mp why); LOW=$(mp low); LOW=${LOW:-0}; PSTART=$(mp start)
-	if [ "$LVL" -lt 0 ] || { [ "$SET" = auto ] && [ "$(mp set)" != auto ]; }; then LVL=$BASE WHY="$TOTAL MB RAM" LOW=0; fi
+	LVL=$(rank "$(mp level)"); WHY=$(mp why); LOW=$(mp low)
+	[ "$LOW" = 1 ] || LOW=0
+	RESET=$(mp reset)
 	if [ "$SET" = auto ]; then
-		[ "$LVL" -lt "$BASE" ] && LVL=$BASE WHY="$TOTAL MB RAM"
-		up=$((PREV_END - ${PSTART:-0}))
-		if [ -n "$PREV_KILLED" ] && [ -n "$PSTART" ] && [ -n "$PREV_END" ] && [ $up -ge -60 ] && [ $up -lt 90 ] &&
-		   [ "$LVL" -lt 2 ]; then
-			LVL=$((LVL + 1)) WHY="the last start was closed for memory" LOW=0
+		# Every explicit Auto selection has its own ID, even while Auto is
+		# selected. Store the consumed ID with the level in one atomic rename.
+		# Keep it across unrelated saves and if the setting cannot be read.
+		REQUEST=$(tvs memReset '"[0-9a-f]{32}"')
+		if [ "$LVL" -lt "$BASE" ] || [ "$(mp set)" != auto ] ||
+		   [ "$WHY" = "the last start was closed for memory" ] ||
+		   { [ -n "$REQUEST" ] && [ "$REQUEST" != "$RESET" ]; }; then
+			LVL=$BASE WHY="$TOTAL MB RAM" LOW=0
+		fi
+		[ -z "$REQUEST" ] || RESET=$REQUEST
+		if [ "${CN_LOADER_RETRY:-}" = 1 ]; then
+			: # The previous attempt already counted this launch.
 		elif [ -n "$FREE" ] && [ "$LVL" -lt 2 ] && [ "$FREE" -lt "$(need $LVL)" ]; then
 			LOW=$((LOW + 1))
 			if [ $LOW -ge 2 ]; then
@@ -347,14 +350,16 @@ if [ -x "$B/chrome" ]; then
 		PROFILE=$(pname $LVL)
 	else
 		PROFILE=$SET
+		LVL=$BASE WHY="$TOTAL MB RAM" LOW=0
 	fi
-	{ echo "level=$(pname $LVL)"; echo "why=$WHY"; echo "low=$LOW"; echo "start=$(date +%s)"; echo "set=$SET"
+	{ echo "level=$(pname $LVL)"; echo "why=$WHY"; echo "low=$LOW"; echo "reset=$RESET"; echo "set=$SET"
 	} > "$MP.tmp" 2>/dev/null && mv -f "$MP.tmp" "$MP"
 	[ "$SET" = auto ] || WHY="set in TV Tools"
 	M=$(grep -o -E 'memprofile=(full|medium|saver)' "$T/media.opts" 2>/dev/null | tail -n 1)
 	[ -n "$M" ] && PROFILE=${M#*=} WHY="media.opts"
 	SAVER=; [ "$PROFILE" = saver ] && SAVER=1
 	echo "profile $PROFILE ($WHY; setting $SET, $TOTAL MB RAM, ${FREE:-unknown} MB free at start)" > "$T/profile.txt"
+	unset CN_LOADER_RETRY
 	# Full uses Chrome's New Tab page (also with media.opts "newtab=classic" or "ntpbar=on"). Never edit the IPK.
 	CLASSIC=; [ "$PROFILE" = full ] && CLASSIC=classic
 	grep -qxE 'newtab=classic|ntpbar=on' "$T/media.opts" 2>/dev/null && CLASSIC=classic
@@ -538,8 +543,8 @@ if [ -x "$B/chrome" ]; then
 	echo "hdr $CN_TV_HDR ($HDR_FROM)" > "$T/hdr.txt"
 	# Screen saver: patch 0049 writes the number of playing media sessions to $CN_PLAYSTATE_FILE; the launcher's screen
 	# saver guard answers webOS's screen saver requests from it.
-	# Patch 0079 (Saver): one V8 collection 3 s after leaving a page with a large script heap, never during playback.
-	# It frees 30-40 MB after YouTube but pauses the page for 50-60 ms. media.opts "navtrim=on" / "navtrim=off".
+	# Patch 0079 (Saver): 3 s after leaving a page with a large script heap, V8 is asked to start freeing it
+	# (incremental, never during playback). media.opts "navtrim=on" / "navtrim=off".
 	# Patch 0080 (every profile): the browser reads $EXT/mem.json and wakes TV Tools' worker for its memory check only
 	# below 100 MB free. media.opts "maintenance=classic" wakes it every 30 s as before.
 	unset CN_WEBOS_NAV_RECLAIM CN_TVTOOLS_MEMORY

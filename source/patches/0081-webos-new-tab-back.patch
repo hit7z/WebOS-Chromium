@@ -1,0 +1,31 @@
+# why: The browser starts with focus in the empty address bar, and there Back only moved focus to the page, so
+# leaving a fresh New Tab page took three presses (patch 0057 exits on two presses within 3 s). On a New Tab page
+# (Chrome's or TV Tools') with an empty address bar, no history and no on-screen keyboard, that first Back now also
+# counts as the first exit press. Edits, the keyboard, history and sites' own Back handling are unchanged.
+diff --git a/src/chrome/browser/ui/views/frame/browser_view.cc b/src/chrome/browser/ui/views/frame/browser_view.cc
+--- a/src/chrome/browser/ui/views/frame/browser_view.cc
++++ b/src/chrome/browser/ui/views/frame/browser_view.cc
+@@ -1633,6 +1633,23 @@
+         return false;  // the omnibox reverts the edit first
+       }
+       if (page) {
++        // At startup the empty omnibox owns focus. Count Back here as
++        // the first exit press only on a pristine New Tab. Never bypass
++        // an edit, the virtual keyboard, page history or a site's Back.
++        if (in_toolbar && tf && tf->GetText().empty() &&
++            !ui::InputMethodNevaObserver::KeyboardShown() &&
++            !chrome::CanGoBack(browser())) {
++          if (auto* contents = GetActiveWebContents()) {
++            const auto& url = contents->GetLastCommittedURL().spec();
++            if (url == "chrome://newtab/" || url == "chrome://new-tab-page/" ||
++                url == "chrome-extension://ikkplgnegbekkbamfelhaeahnaddgnma/"
++                       "home.html") {
++              page->RequestFocus();
++              TvRemoteBack(this);
++              return true;
++            }
++          }
++        }
+         page->RequestFocus();
+       }
+       return true;

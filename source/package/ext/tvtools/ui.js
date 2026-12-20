@@ -34,7 +34,8 @@ var TV_GROUPS = [
     help: "Full: Chrome's own New Tab page. Medium: a lighter New Tab page with your most visited sites. Saver: " +
       "Medium plus lighter pages (no animations, images load when you scroll to them, muted videos don't start by " +
       "themselves, slower JavaScript), and memory is freed earlier. Auto picks one for the TV's memory and moves to a " +
-      "lighter one if the TV runs low; choose Auto again to start over. Changes apply the next time the browser opens.",
+      "lighter one after two low-memory starts in a row. Choose Auto again to start over. Changes apply the next " +
+      "time the browser opens.",
     options: [["auto", "Auto"], ["full", "Full"], ["medium", "Medium"], ["saver", "Saver"]]
   },
   {
@@ -102,7 +103,11 @@ function tvRender(root, state, opts) {
         b.setAttribute("aria-checked", selected ? "true" : "false");
         if (selected) b.classList.add("on");
         b.addEventListener("click", function () {
-          state.settings[g.id] = o[0];
+          if (g.id === "memProfile" && o[0] === "auto") {
+            tvResetMemoryProfile(state.settings);
+          } else {
+            state.settings[g.id] = o[0];
+          }
           tvSave(state.settings).then(function () { tvRender(root, state, opts); refocus(g.id, o[0]); });
         });
         b.dataset.group = g.id;

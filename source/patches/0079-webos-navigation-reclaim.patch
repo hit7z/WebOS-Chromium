@@ -1,8 +1,10 @@
 # why: The TV's one renderer is reused for the next site, and V8 kept a large site's heap after leaving it (YouTube:
-# 26 MB still in use on the next small page, 41 s later). With CN_WEBOS_NAV_RECLAIM (run.sh: the Saver memory
-# profile), 3 s after the next page has loaded, one V8 collection runs in that renderer only: when the page left had
-# at least 24 MB, the new page is small, nothing plays, and the last collection was 45 s or more before. It frees
-# 30-40 MB after YouTube on a 43UR7500 and pauses the page for 50-60 ms. Logged as "cn-nav:".
+# about 50 MB still in use on the next small page). With CN_WEBOS_NAV_RECLAIM (run.sh: the Saver memory profile),
+# 3 s after the next page has loaded, V8 gets a moderate memory pressure signal, which starts incremental marking;
+# V8 decides when to finish. Only when the page left had at least 24 MB, the new page is small, nothing plays, and
+# the last request was 45 s or more before. If V8 has already freed the heap, nothing is sent. On a 43UR7500 the
+# renderer used about 50 MB less 7 s after leaving YouTube, and the page paused for about 0.1 s. Logged as "cn-nav:".
+# (1.1.35 forced a full collection instead: 0.2 s pauses.)
 diff --git a/src/content/renderer/render_frame_impl.cc b/src/content/renderer/render_frame_impl.cc
 --- a/src/content/renderer/render_frame_impl.cc
 +++ b/src/content/renderer/render_frame_impl.cc
@@ -21,7 +23,7 @@ diff --git a/src/content/renderer/render_frame_impl.cc b/src/content/renderer/re
 
  #include <algorithm>
  #include <memory>
-@@ -318,6 +326,39 @@
+@@ -318,6 +326,33 @@
 
  #if defined(OS_WEBOS)
  const int kExtraCharsBeforeAndAfterSelection = 500;
@@ -41,12 +43,6 @@ diff --git a/src/content/renderer/render_frame_impl.cc b/src/content/renderer/re
 +  return state;
 +}
 +
-+size_t WebosHeapBytes(v8::Isolate* isolate) {
-+  v8::HeapStatistics stats;
-+  isolate->GetHeapStatistics(&stats);
-+  return stats.used_heap_size() + stats.external_memory();
-+}
-+
 +bool WebosPlaybackIdle() {
 +  const char* path = getenv("CN_PLAYSTATE_FILE");
 +  FILE* file = path ? fopen(path, "re") : nullptr;
@@ -61,7 +57,7 @@ diff --git a/src/content/renderer/render_frame_impl.cc b/src/content/renderer/re
  #else
  const int kExtraCharsBeforeAndAfterSelection = 100;
  #endif
-@@ -4271,6 +4312,61 @@
+@@ -4271,6 +4306,61 @@
                           frame_->IsOutermostMainFrame());
    }
 
@@ -109,9 +105,9 @@ diff --git a/src/content/renderer/render_frame_impl.cc b/src/content/renderer/re
 +              }
 +              state.collected = now;
 +              isolate->MemoryPressureNotification(
-+                  v8::MemoryPressureLevel::kCritical);
-+              LOG(ERROR) << "cn-nav: V8 bytes " << bytes << " -> "
-+                           << WebosHeapBytes(isolate) << " in "
++                  v8::MemoryPressureLevel::kModerate);
++              LOG(ERROR) << "cn-nav: incremental request, V8 bytes "
++                           << bytes << " submitted in "
 +                           << (base::TimeTicks::Now() - now).InMilliseconds()
 +                           << " ms";
 +            },
@@ -123,7 +119,7 @@ diff --git a/src/content/renderer/render_frame_impl.cc b/src/content/renderer/re
    for (auto& observer : observers_)
      observer.DidFinishLoad();
  }
-@@ -4941,6 +5037,24 @@
+@@ -4941,6 +5031,24 @@
 
  void RenderFrameImpl::WillReleaseScriptContext(v8::Local<v8::Context> context,
                                                 int world_id) {

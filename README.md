@@ -74,15 +74,14 @@ Set in TV Tools > Memory profile. A change applies the next time the browser ope
 |---|---|
 | Full | Chrome's own New Tab page. |
 | Medium | A lighter New Tab page from TV Tools: search, your shortcuts and your most visited sites. The browser starts with about 45 MB less memory. |
-| Saver | Medium, plus lighter pages (no animations, images load when you scroll to them, muted videos don't start by themselves, slower JavaScript), tabs unloaded after 10 minutes, caches trimmed from 250 MB free, and memory freed after you leave a large page (30-40 MB after YouTube; that page can pause for a moment once). |
+| Saver | Medium, plus lighter pages (no animations, images load when you scroll to them, muted videos don't start by themselves, slower JavaScript), tabs unloaded after 10 minutes, caches trimmed from 250 MB free, and memory freed sooner after you leave a large page (about 50 MB sooner after YouTube; the next page can pause for about 0.1 s once). |
 
 In every profile the storage service runs inside the browser, one process fewer, and TV Tools only wakes for its
 memory check when the TV is low on memory.
 
 **Auto** (default) picks Full on TVs with 1.7 GB of memory or more, Medium from 1 GB, and Saver below, as the TV
-reports it (LG's own figure is a little higher). It moves one profile lighter, and stays there, when webOS closed the
-browser within 90 seconds of starting, or after two starts in a row with less free memory than the profile needs
-(Full 300 MB, Medium 220 MB). It never moves back by itself: choose Auto again to start over. TV Tools shows what
+reports it (LG's own figure is a little higher). It moves one profile lighter, and stays there, after two starts in
+a row with less free memory than the profile needs (Full 300 MB, Medium 220 MB). It never moves back by itself: choose Auto again to start over. TV Tools shows what
 Auto picked and why.
 
 Saver replaces Lite mode: Lite mode On became Saver, Off became Full, Auto stays Auto.
@@ -167,16 +166,18 @@ Reported working by testers:
 How fast it is depends a lot on the model. If you try it on another TV, please report it with the TV compatibility
 issue template, whether it works or not.
 
-## New in 1.1.35
+## New in 1.1.38
 
 - Memory profiles in TV Tools: Full, Medium, Saver and Auto, in place of Lite mode. Auto picks one for the TV's
-  memory and moves to a lighter one when webOS closes the browser for lack of memory (#55). See
+  memory and moves to a lighter one when the TV keeps starting with too little free memory (#55). See
   [Memory profiles](#memory-profiles).
 - Medium and Saver have a lighter New Tab page with your most visited sites and shortcuts you can edit. The browser
   starts with about 45 MB less memory.
 - In every profile: one process fewer for storage, and TV Tools no longer wakes every 30 seconds.
 - Updating TV Tools no longer removes websites' offline data (service workers).
 - On TVs that don't report free memory, the memory guard no longer closes pages by mistake.
+- Back on a fresh New Tab page now starts the exit prompt with the first press, also when the address bar has focus.
+- webOS 4.4: if the browser fails to start because of a rare error in the TV's system loader, it starts again once.
 
 ## New in 1.1.28
 
