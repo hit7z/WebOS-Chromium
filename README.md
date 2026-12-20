@@ -46,14 +46,14 @@ Tools off for that site from its toolbar button to see whether it's the cause.
 
 | Setting | Options | What it does |
 |---|---|---|
-| Lite mode | Auto (default), Off, On | Lighter pages: no animations, images and frames load when you scroll to them, muted videos don't start by themselves, and JavaScript uses less memory but runs slower (about 25% in Speedometer). Auto turns it on only when the TV had less than 200 MB free when the browser opened. The JavaScript part changes the next time the browser opens. |
+| Memory profile | Auto (default), Full, Medium, Saver | How hard the browser saves memory. See [Memory profiles](#memory-profiles). |
 | Website version | TV (default), Desktop, Custom | TV asks sites for their TV layout (YouTube opens its TV interface, made for the remote). Desktop asks for normal pages. Custom sends a user agent you type in. |
 | Per-site version | TV or desktop for the current site | Keeps one site on its desktop version. A site that shows a Cloudflare check switches to desktop by itself. |
 | Maximum video resolution | Auto, 4K, 1080p, 720p, 480p, 360p | Limits video quality on every site, not only YouTube. 4K is opt-in and can stutter when a video starts. |
 | Maximum frame rate | Auto, 60 fps, 30 fps | Skips streams above that frame rate. |
 | Video codec | Auto, H.264 only | H.264 only is the safest choice if a video won't play. |
 | Per-site video limits | On or off for the current site | Lets a site make its own choice. |
-| Unload background tabs | Auto (default), Never, 5 min, 15 min, 30 min, 1 hour | Frees memory from tabs you haven't looked at. They reload when you open them. Auto: after 30 minutes (10 while Lite mode is on), and the least recently used one at once when the TV has less than 100 MB free. |
+| Unload background tabs | Auto (default), Never, 5 min, 15 min, 30 min, 1 hour | Frees memory from tabs you haven't looked at. They reload when you open them. Auto: after 30 minutes (10 with Saver), and the least recently used one at once when the TV has less than 100 MB free. |
 | Maximum open tabs | No limit, 3, 5, 8, 10 | Opening one more tab closes the one you used least recently. |
 | Pause videos in background tabs | Off, On | Pauses a video when you switch tabs. |
 | Screen saver | Auto (default), Off | Auto: the TV's screen saver comes on as usual, but not while a video or sound plays. Off: no screen saver while the browser is in front, for players where Auto doesn't notice the video. On an OLED TV a still picture can burn in, so use Off only while you watch. |
@@ -66,6 +66,27 @@ TV Tools says no; that's how YouTube and most players choose. It also removes th
 DASH (`.mpd`) playlists before the player reads them. At least the smallest stream always stays, and a plain single
 `.mp4` plays as it is.
 
+### Memory profiles
+
+Set in TV Tools > Memory profile. A change applies the next time the browser opens.
+
+| Profile | What it does |
+|---|---|
+| Full | Chrome's own New Tab page. |
+| Medium | A lighter New Tab page from TV Tools: search, your shortcuts and your most visited sites. The browser starts with about 45 MB less memory. |
+| Saver | Medium, plus lighter pages (no animations, images load when you scroll to them, muted videos don't start by themselves, slower JavaScript), tabs unloaded after 10 minutes, caches trimmed from 250 MB free, and memory freed after you leave a large page (30-40 MB after YouTube; that page can pause for a moment once). |
+
+In every profile the storage service runs inside the browser, one process fewer, and TV Tools only wakes for its
+memory check when the TV is low on memory.
+
+**Auto** (default) picks Full on TVs with 1.7 GB of memory or more, Medium from 1 GB, and Saver below, as the TV
+reports it (LG's own figure is a little higher). It moves one profile lighter, and stays there, when webOS closed the
+browser within 90 seconds of starting, or after two starts in a row with less free memory than the profile needs
+(Full 300 MB, Medium 220 MB). It never moves back by itself: choose Auto again to start over. TV Tools shows what
+Auto picked and why.
+
+Saver replaces Lite mode: Lite mode On became Saver, Off became Full, Auto stays Auto.
+
 ### Flags for testing
 
 For testing, a few switches can be set over SSH (Developer Mode or a rooted TV) in
@@ -74,8 +95,12 @@ Close and reopen the browser to apply them. A TV restart clears them.
 
 | Flag | What it does |
 |---|---|
-| `js=lite` | Lite mode on, whatever TV Tools is set to: both the lighter pages and the slower, smaller JavaScript. |
-| `js=full` | Lite mode off, whatever TV Tools is set to. |
+| `memprofile=full`, `=medium`, `=saver` | That memory profile, whatever TV Tools is set to. |
+| `js=lite`, `js=full` | Saver's lighter pages and slower JavaScript on or off, whatever the profile. |
+| `newtab=classic` | Chrome's New Tab page in any profile. `ntpbar=on` also brings back its Google bar and footer. |
+| `navtrim=on`, `navtrim=off` | The memory cleanup after leaving a large page on or off, whatever the profile. |
+| `storage=separate` | The storage service in its own process, as in 1.1.28 and older. |
+| `maintenance=classic` | TV Tools wakes every 30 seconds for its memory check, as in 1.1.28 and older. |
 | `smp=ndl` | webOS 4 only: hardware video through LG's older NDL player instead of the buffered player (1.1.0 and older). |
 | `esaudio=off` | webOS 5 and newer: a video's AAC or Opus sound is decoded by the browser and sent to the TV as PCM, as in 1.1.7 and older, instead of going to the TV's own decoder. `esaudio=aac` does this for Opus only. |
 | `esaudio=on` | webOS 4 (test): a video's AAC sound goes to the TV's own decoder instead of being decoded by the browser. Opus sound (most YouTube videos) stays as before. |
@@ -83,7 +108,7 @@ Close and reopen the browser to apply them. A TV restart clears them.
 | `hdr=off` | No HDR: pages see an SDR screen and the TV isn't told about HDR video, as in 1.1.26 and older. `hdr=on` turns HDR on without asking the TV whether it supports it. |
 | `omnibox=lite` | A lighter address bar for the remote: 5 suggestions, fewer suggestion sources, and suggestions only after a short pause in typing. On an LG C1 it reacts in about 90 ms instead of 160 ms. |
 
-For example: `echo js=full >> /tmp/io.github.sarahahzub.chromium/media.opts`
+For example: `echo memprofile=full >> /tmp/io.github.sarahahzub.chromium/media.opts`
 
 ## Install
 
@@ -141,6 +166,17 @@ Reported working by testers:
 
 How fast it is depends a lot on the model. If you try it on another TV, please report it with the TV compatibility
 issue template, whether it works or not.
+
+## New in 1.1.35
+
+- Memory profiles in TV Tools: Full, Medium, Saver and Auto, in place of Lite mode. Auto picks one for the TV's
+  memory and moves to a lighter one when webOS closes the browser for lack of memory (#55). See
+  [Memory profiles](#memory-profiles).
+- Medium and Saver have a lighter New Tab page with your most visited sites and shortcuts you can edit. The browser
+  starts with about 45 MB less memory.
+- In every profile: one process fewer for storage, and TV Tools no longer wakes every 30 seconds.
+- Updating TV Tools no longer removes websites' offline data (service workers).
+- On TVs that don't report free memory, the memory guard no longer closes pages by mistake.
 
 ## New in 1.1.28
 
@@ -222,8 +258,8 @@ issue template, whether it works or not.
   own user inside webOS's app jail. Keep it updated, and think twice before signing in to important accounts or
   saving passwords on the TV. A warning bar says this at every start (it has a Hide button, and from the third start
   "Don't show again").
-- Google traffic that stays: the New Tab page talks to www.google.com and www.gstatic.com because Google is the
-  default search engine. Choosing another search engine in Settings stops that.
+- Google traffic that stays: Chrome's New Tab page (the Full profile) talks to www.google.com and www.gstatic.com
+  because Google is the default search engine. Choosing another search engine in Settings stops that.
 - No DRM: there's no Widevine, so Netflix, Prime Video and similar sites won't play.
 - Dolby sound and HDR need webOS 5 or newer. On webOS 4 sites still get stereo sound and SDR video. Dolby Vision
   isn't supported: those videos play as HDR10 where the site offers that.
