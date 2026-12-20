@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>New Tab</title>
+<link rel="icon" href="browser.png">
+<style>
+:root{color-scheme:light dark;--paper:#f7f9fc;--ink:#202632;--card:white;--line:#dce2ec;--muted:#526076;--blue:#1967d2}
+@media(prefers-color-scheme:dark){:root{--paper:#181b20;--ink:#f1f3f4;--card:#282c33;--line:#414853;--muted:#b6c0d0;--blue:#9fc7ff}}
+*{box-sizing:border-box}
+body{background:var(--paper);color:var(--ink);margin:0;font:17px sans-serif}
+main{width:min(90%,850px);margin:clamp(24px,10vh,120px) auto 0;text-align:center}
+h1{display:flex;justify-content:center;align-items:center;gap:16px;font-size:40px;font-weight:500;letter-spacing:-1px}
+input,button,a{font:inherit;color:inherit}
+input,dialog,#search{border:1px solid var(--line);background:var(--card);border-radius:16px}
+button,a{border:0;background:none;cursor:pointer;text-decoration:none;border-radius:12px;padding:12px}
+#search{display:flex;align-items:center;padding:6px 15px 6px 22px;max-width:676px;margin:auto;border-radius:40px}
+#search input{flex:1;border:none;min-width:0;font-size:21px}
+#search input:focus{outline:0}
+#search button{padding:6px 10px;font-size:26px}
+button,#edit{color:var(--blue)}
+nav{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin:32px auto 20px}
+nav a{width:126px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+nav span{display:grid;place-items:center;margin:0 auto 13px;width:58px;height:58px;border-radius:50%;background:var(--card);color:var(--blue);border:1px solid var(--line);font-size:25px}
+nav img{width:32px;height:32px}
+a:hover,button:hover{background:var(--line)}
+:focus-visible,#search:focus-within{outline:3px solid var(--blue);outline-offset:3px}
+small{display:block;margin-top:32px;color:var(--muted)}
+dialog{text-align:left;width:min(90%,500px);padding:24px;color:inherit}
+dialog::backdrop{background:#10172080}
+label select{font:inherit;padding:6px}
+label{display:block;margin:12px 0}
+dialog input{width:100%;padding:12px;margin-top:6px}
+#message:empty{display:none}
+</style>
+<main>
+<h1><img src="browser.png" width="54" height="54" alt="">Chromium</h1>
+<form id="search" role="search">
+<input required id="query" aria-label="Search or enter address" placeholder="Search or enter address" autocomplete="off">
+<button aria-label="Go">→</button>
+</form>
+<nav aria-label="Shortcuts"></nav>
+<button id="edit">Edit shortcuts</button>
+<small id="note">New Tab by TV Tools</small>
+<p role="status" id="message"></p>
+</main>
+<dialog>
+<form id="editor">
+<label>Shortcut <select id="slot"></select></label>
+<label>Name<input id="name" maxlength="40" required></label>
+<label>Address<input id="url" maxlength="2048" required placeholder="https://example.org"></label>
+<button>Save</button> <button type="button" id="remove">Remove</button> <button type="button" id="cancel">Cancel</button>
+</form>
+</dialog>
+<script src="home.js"></script>
+</html>

@@ -15,18 +15,18 @@ var TV_DEFAULTS = {
   customUA: "",
   desktopSites: [],     // host names that always get the normal (desktop) user agent
   googleDesktop: true,  // Google search gets the desktop user agent (with the TV one it drops udm=14, the "Web" filter)
-  lite: "auto",         // "auto" | "on" | "off": no animations, lazy images, no muted autoplay, plus V8 lite mode
-                        // (set by run.sh at start). Auto = on when the TV had less than 200 MB free at start.
+  memProfile: "auto",   // "auto" | "full" | "medium" | "saver" (2.7.0, replaces Lite mode). run.sh picks the
+                        // profile at start (README "Memory profiles"); Saver includes the old Lite mode.
   discardMinutes: "auto", // unload background tabs after this many minutes; 0 = never. "auto" (2.5.0): after 30
-                        // minutes (10 while Lite mode is on), and the oldest one when the TV runs low on memory
+                        // minutes (10 with Saver), and the oldest one when the TV runs low on memory
   tabLimit: 0,          // close the least recently used tab above this many tabs; 0 = no limit
   pauseHidden: false,   // pause videos when their tab goes to the background
   screenSaver: "auto",  // "auto" | "off" (2.6.0): "off" keeps the TV's screen saver away while the browser is in front;
                         // "auto" = the TV's own screen saver, except while a video or sound plays (the launcher)
-  settingsVersion: 2    // 2 (2.5.0): discardMinutes may be "auto"
+  settingsVersion: 3    // 2 (2.5.0): discardMinutes may be "auto"; 3 (2.7.0): memProfile replaces lite
 };
 
-// Tab unloading for "auto": minutes (Lite mode on / off), and below how many MB available the oldest background tab
+// Tab unloading for "auto": minutes (Saver / other profiles), and below how many MB available the oldest background tab
 // goes. Chrome's Memory Saver does the time part too, but even its "aggressive" level waits 2 hours. 100 MB: webOS's memory manager closes the whole app at about 60-75 MB available (owner's 43UR7500), and
 // Chrome's own urgent discarding (patch 0064) acts only at critical pressure, below 20 MB (run.sh).
 var TV_LITE_DISCARD_MINUTES = 10, TV_DISCARD_MINUTES = 30, TV_LOW_MEMORY_MB = 100;
@@ -51,10 +51,12 @@ function tvUserAgent(s) {
 // memory). With a hardware decoder for H.264 only (webOS 4, NDL API 1): H.264 up to 1080p30; other codecs would be
 // decoded in software, and 1080p VP9/AV1 in software filled an 844 MB TV until webOS closed the app (2026-11-04).
 // Without it (software decoding): H.264 up to 720p30, the only thing the CPU decodes smoothly.
-// Lite mode setting: "auto", "on" or "off" (before 1.1.1 it was false/true; false was the default, so it becomes Auto).
-function tvLiteSetting(v) {
-  if (v === true || v === "on") return "on";
-  return v === "off" ? "off" : "auto";
+// Memory profile setting. Settings saved before 2.7.0 have Lite mode instead: On becomes Saver, Off becomes Full,
+// Auto stays Auto (before 1.1.1 Lite mode was false/true; false was the default, so it becomes Auto).
+function tvProfileSetting(s) {
+  if (["auto", "full", "medium", "saver"].indexOf(s.memProfile) >= 0) return s.memProfile;
+  if (s.lite === true || s.lite === "on") return "saver";
+  return s.lite === "off" ? "full" : "auto";
 }
 
 function tvEffective(s, hardware, host, hwH264, lowMem) {
@@ -66,15 +68,16 @@ function tvEffective(s, hardware, host, hwH264, lowMem) {
     maxFps: s.maxFps === "auto" ? (hw && !h264hw ? 60 : 30) : Number(s.maxFps),
     h264Only: s.codec === "h264" || (s.codec === "auto" && (!hw || h264hw)),
     ua: tvHostIn(host, s.desktopSites) || (s.googleDesktop !== false && tvIsGoogle(host)) ? null : tvUserAgent(s),
-    lite: tvLiteSetting(s.lite) === "on" || (tvLiteSetting(s.lite) === "auto" && lowMem === true),
+    lite: tvLiteOn(s, lowMem),
     pauseHidden: !!s.pauseHidden
   };
 }
 
-// Lite mode in effect: On, or Auto on a TV that had less than 200 MB free when the browser opened.
+// Saver's page tweaks and shorter tab unloading: the Saver profile, or Auto when run.sh chose Saver at start
+// ("lowmem" in hw.json). A change applies to pages at once; the JavaScript part (V8 lite) at the next start.
 function tvLiteOn(s, lowMem) {
-  var l = tvLiteSetting(s.lite);
-  return l === "on" || (l === "auto" && lowMem === true);
+  var p = tvProfileSetting(s);
+  return p === "saver" || (p === "auto" && lowMem === true);
 }
 
 // Minutes after which background tabs are unloaded (0 = never), and whether low memory unloads one at once.
@@ -86,15 +89,18 @@ function tvDiscard(s, lowMem) {
 }
 
 function tvLoad() {
-  return chrome.storage.local.get(["settings", "hardware", "hwH264", "lowMem", "freeMB"]).then(function (r) {
+  return chrome.storage.local.get(["settings", "hardware", "hwH264", "lowMem", "freeMB", "profile", "profileWhy"])
+      .then(function (r) {
     var s = Object.assign({}, TV_DEFAULTS, r.settings || {});
-    s.lite = tvLiteSetting(s.lite);
+    s.memProfile = tvProfileSetting(r.settings || {});
+    delete s.lite;
     // Settings saved before 2.5.0 hold discardMinutes 0, the old default "Never": they move to Auto once.
     if (r.settings && !(r.settings.settingsVersion >= 2) && Number(r.settings.discardMinutes) === 0) {
       s.discardMinutes = "auto";
     }
     return { settings: s, hardware: r.hardware !== false, hwH264: r.hwH264 === true, lowMem: r.lowMem === true,
-             freeMB: typeof r.freeMB === "number" ? r.freeMB : null };
+             freeMB: typeof r.freeMB === "number" ? r.freeMB : null,
+             profile: typeof r.profile === "string" ? r.profile : null, profileWhy: r.profileWhy || "" };
   });
 }
 

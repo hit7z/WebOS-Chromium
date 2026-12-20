@@ -3,13 +3,6 @@
 
 var TV_GROUPS = [
   {
-    id: "lite", title: "Lite mode", section: "browsing",
-    help: "Lighter pages: no animations, images load when you scroll to them, muted videos don't start by themselves, " +
-      "and JavaScript uses less memory but runs slower. Auto turns it on when the TV had less than 200 MB free when " +
-      "the browser opened. The JavaScript part changes the next time the browser opens.",
-    options: [["auto", "Auto"], ["off", "Off"], ["on", "On"]]
-  },
-  {
     id: "uaMode", title: "Website version", section: "browsing",
     help: "TV asks sites for their TV layout (YouTube opens its TV app). Desktop asks for the normal desktop pages.",
     options: [["tv", "TV"], ["desktop", "Desktop"], ["custom", "Custom"]]
@@ -37,9 +30,17 @@ var TV_GROUPS = [
     options: [["auto", "Auto"], ["off", "Off"]]
   },
   {
+    id: "memProfile", title: "Memory profile", section: "memory",
+    help: "Full: Chrome's own New Tab page. Medium: a lighter New Tab page with your most visited sites. Saver: " +
+      "Medium plus lighter pages (no animations, images load when you scroll to them, muted videos don't start by " +
+      "themselves, slower JavaScript), and memory is freed earlier. Auto picks one for the TV's memory and moves to a " +
+      "lighter one if the TV runs low; choose Auto again to start over. Changes apply the next time the browser opens.",
+    options: [["auto", "Auto"], ["full", "Full"], ["medium", "Medium"], ["saver", "Saver"]]
+  },
+  {
     id: "discardMinutes", title: "Unload background tabs after", section: "memory",
-    help: "Frees memory. An unloaded tab reloads when you open it again. Auto: tabs unused for 30 minutes (10 while Lite mode is " +
-      "on), and the least recently used one at once when the TV runs low on memory.",
+    help: "Frees memory. An unloaded tab reloads when you open it again. Auto: tabs unused for 30 minutes (10 with " +
+      "Saver), and the least recently used one at once when the TV runs low on memory.",
     options: [["auto", "Auto"], [0, "Never"], [5, "5 min"], [15, "15 min"], [30, "30 min"], [60, "1 hour"]]
   },
   {
@@ -53,15 +54,17 @@ var TV_GROUPS = [
   }
 ];
 
-function tvAutoText(id, hw, h264hw, lowMem, freeMB, settings) {
+var TV_PROFILE_NAMES = { full: "Full", medium: "Medium", saver: "Saver" };
+
+function tvAutoText(id, hw, h264hw, lowMem, freeMB, settings, profile, profileWhy) {
   h264hw = hw && h264hw === true;
   if (id === "discardMinutes") {
-    return settings && tvLiteOn(settings, lowMem) ? "Auto = after 10 min (Lite mode is on), and when memory is low"
+    return settings && tvLiteOn(settings, lowMem) ? "Auto = after 10 min (Saver), and when memory is low"
                                                   : "Auto = after 30 min, and when memory is low";
   }
-  if (id === "lite") {
-    var mb = typeof freeMB === "number" ? " (" + freeMB + " MB free at start)" : "";
-    return (lowMem ? "Auto = On" : "Auto = Off") + mb;
+  if (id === "memProfile") {
+    if (!TV_PROFILE_NAMES[profile]) return "";
+    return "Auto = " + TV_PROFILE_NAMES[profile] + (profileWhy ? " (" + profileWhy + ")" : "");
   }
   if (id === "screenSaver") return "Auto = no screen saver while a video or sound plays";
   if (id === "maxRes") return hw ? "Auto = 1080p" : "Auto = 720p";
@@ -107,7 +110,8 @@ function tvRender(root, state, opts) {
         seg.appendChild(b);
       });
       row.appendChild(seg);
-      var note = tvAutoText(g.id, state.hardware, state.hwH264, state.lowMem, state.freeMB, state.settings);
+      var note = tvAutoText(g.id, state.hardware, state.hwH264, state.lowMem, state.freeMB, state.settings,
+                            state.profile, state.profileWhy);
       if (note && String(state.settings[g.id]) === "auto") row.appendChild(tvEl("div", "hint", note));
       if (g.id === "screenSaver" && state.settings.screenSaver === "off")
         row.appendChild(tvEl("div", "hint", "No screen saver while the browser is in front. OLED: mind burn-in."));

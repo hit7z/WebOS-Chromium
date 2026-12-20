@@ -57,7 +57,7 @@
     renderSite();
     tvRender(document.getElementById("groups"), state, { compact: true });
     document.getElementById("more").onclick = function () { chrome.runtime.openOptionsPage(); window.close(); };
-    var first = document.querySelector('button[data-group="lite"].on');
+    var first = document.querySelector('button.opt.on');
     if (first) first.focus();
   });
 })();

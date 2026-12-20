@@ -4,15 +4,20 @@
 importScripts("settings.js");
 
 // run.sh writes hw.json next to this file: {"hardware": true} when the TV's hardware decoder is in use, plus
-// "h264": true when it decodes only H.264 (webOS 4, NDL API 1), and "lowmem" / "freeMB": whether the TV had less than
-// 200 MB free when the browser started (Lite mode "Auto" is then on) and how much.
+// "h264": true when it decodes only H.264 (webOS 4, NDL API 1), "freeMB": free memory when the browser started, and
+// "profile" / "why": the memory profile in use and the reason ("lowmem": true for Saver).
 fetch(chrome.runtime.getURL("hw.json"))
   .then(function (r) { return r.json(); })
   .then(function (j) {
     return chrome.storage.local.set({ hardware: j.hardware !== false, hwH264: j.h264 === true, lowMem: j.lowmem === true,
-                                      freeMB: typeof j.freeMB === "number" ? j.freeMB : null });
+                                      freeMB: typeof j.freeMB === "number" ? j.freeMB : null,
+                                      profile: typeof j.profile === "string" ? j.profile : null,
+                                      profileWhy: typeof j.why === "string" ? j.why : "" });
   })
-  .catch(function () { return chrome.storage.local.set({ hardware: true, hwH264: false, lowMem: false, freeMB: null }); });
+  .catch(function () {
+    return chrome.storage.local.set({ hardware: true, hwH264: false, lowMem: false, freeMB: null, profile: null,
+                                      profileWhy: "" });
+  });
 
 // USER AGENT for network requests (page.js covers navigator.userAgent). One dynamic rule: the TV or custom user
 // agent on every request, except to and from the sites set to "desktop version". Client hints that would still say
@@ -118,14 +123,15 @@ function syncScreenSaver(s) {
     if (s.screenSaver !== "off") return syncKeepScreen(false);
     return browserInFront().then(syncKeepScreen);
   });
-  return syncChain;
+  return syncChain.then(updateAlarm);
 }
 function syncKeepScreen(want) {
   return fetch(chrome.runtime.getURL("keepscreen.json"), { cache: "no-store" })
     .then(function (r) { return r.json(); })
     .then(function (j) { return j.keepScreenOn === true; }, function () { return null; })
     .then(function (have) {
-      if (have === want || (have === null && !want)) return;   // no file and nothing to keep away: nothing to do
+      if (have === want) { hostFailedAt = 0; return; }
+      if (have === null && !want && !hostFailedAt) return;   // no file and no pending retry
       if (hostFailedAt && Date.now() - hostFailedAt < 300000) return;
       return chrome.runtime.sendNativeMessage(TV_HOST, { keepScreenOn: want }).then(function (r) {
         if (!r || r.keepScreenOn !== want) throw new Error(JSON.stringify(r));
@@ -150,11 +156,13 @@ chrome.storage.onChanged.addListener(function (c, area) {
   hostFailedAt = 0;   // a change by the user is always tried
   syncScreenSaver(s);
 });
+chrome.tabs.onRemoved.addListener(function () { updateAlarm(); });
 chrome.tabs.onCreated.addListener(function (tab) {
+  updateAlarm();
   tvLoad().then(function (r) { enforceTabLimit(r.settings, tab.id); });
 });
 
-// TAB UNLOADING, every 30 s: tabs not used for the set minutes. With "Auto" (2.5.0): when the TV has less than
+// TAB UNLOADING, based on deadlines and 30 s pressure checks: tabs not used for the set minutes. With "Auto" (2.5.0): when the TV has less than
 // TV_LOW_MEMORY_MB available, the least recently used background tab (one per check; all tabs share one renderer, so
 // this frees memory before webOS closes the app or the memory guard ends that renderer and every tab with it), and
 // every tab unused for 30 minutes (10 while Lite mode is on). Never the visible tab, a tab playing sound, a pinned tab, or one already unloaded.
@@ -167,14 +175,64 @@ function tvAvailableMB() {
     .catch(function () { return null; });
 }
 
-chrome.alarms.create("tvtools-discard", { periodInMinutes: 0.5 });
+// Use a native memory check for Auto and a separate one-shot alarm for age.
+// Never filter the screen saver heartbeat or a failed native host retry.
+// Older browsers simply deliver every pressure tick to the worker.
+var alarmName = "tvtools-discard", pressureName = "tvtools-pressure", dueName = "tvtools-due";
+var alarmChain = Promise.resolve();
+async function periodic(name, needed) {
+  var current = await chrome.alarms.get(name);
+  if (needed && !current) await chrome.alarms.create(name, { periodInMinutes: 0.5 });
+  if (!needed && current) await chrome.alarms.clear(name);
+}
+async function reschedule() {
+  var state = await tvLoad();
+  var tabs = await chrome.tabs.query({});
+  var policy = tvDiscard(state.settings, state.lowMem);
+  var heartbeat = !!hostFailedAt || state.settings.screenSaver === "off";
+  var multiple = tabs.length > 1;
+  await periodic(alarmName, heartbeat);
+  await periodic(pressureName, multiple && !heartbeat && policy.onLowMemory);
+  var current = await chrome.alarms.get(dueName);
+  if (heartbeat || !multiple || policy.minutes <= 0) {
+    if (current) await chrome.alarms.clear(dueName);
+    return;
+  }
+  // A tab can become inactive, unpinned or quiet without waking this worker.
+  // Include it in the deadline calculation and check eligibility at dispatch.
+  var now = Date.now(), earliest = Infinity;
+  tabs.forEach(function (tab) {
+    if (!tab.discarded) {
+      earliest = Math.min(earliest, (tab.lastAccessed || now) + policy.minutes * 60000);
+    }
+  });
+  if (earliest === Infinity) {
+    if (current) await chrome.alarms.clear(dueName);
+    return;
+  }
+  var when = Math.max(now + 30000, Math.ceil(earliest) + 1);
+  // Do not postpone a pending check when more tab events arrive.
+  if (!current || current.scheduledTime > when) await chrome.alarms.create(dueName, { when: when });
+}
+function updateAlarm() {
+  alarmChain = alarmChain.then(reschedule).catch(async function (err) {
+    console.warn("TV Tools: keeping periodic checks", err);
+    try { await periodic(alarmName, true); }
+    catch (e) { console.warn("TV Tools: cannot schedule check", e); }
+  });
+  return alarmChain;
+}
+
 chrome.alarms.onAlarm.addListener(function (alarm) {
-  if (alarm.name !== "tvtools-discard") return;
+  if (![alarmName, pressureName, dueName].includes(alarm.name)) return;
   tvLoad().then(function (r) {
     syncScreenSaver(r.settings);
     var d = tvDiscard(r.settings, r.lowMem);
     if (d.minutes <= 0 && !d.onLowMemory) return;
-    return Promise.all([chrome.tabs.query({}), d.onLowMemory ? tvAvailableMB() : null]).then(function (res) {
+    // A due alarm can coincide with a pressure tick. Only the latter
+    // unloads an extra tab for pressure. A heartbeat covers both jobs.
+    var checkMemory = d.onLowMemory && alarm.name !== dueName;
+    return Promise.all([chrome.tabs.query({}), checkMemory ? tvAvailableMB() : null]).then(function (res) {
       var tabs = res[0].filter(function (t) {
         return !t.active && !t.audible && !t.pinned && !t.discarded && t.lastAccessed;
       });

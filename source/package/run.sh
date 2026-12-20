@@ -89,8 +89,15 @@ cd "$T"
 # after a kill: no "restore pages?" bubble
 P=$S/profile/Default/Preferences
 NEWPROF=; [ -f "$P" ] || NEWPROF=1   # Chrome has never run with this profile (used by the handover below)
+# For the memory profile below: whether the last session was killed (Chrome never wrote a clean exit) and when Chrome
+# last wrote its preferences, before the line after this one changes both.
+PREV_KILLED=; PREV_END=
+if [ -f "$P" ]; then
+	grep -q '"exit_type":"Crashed"' "$P" && PREV_KILLED=1
+	PREV_END=$(stat -c %Y "$P" 2>/dev/null || date -r "$P" +%s 2>/dev/null)
+fi
 [ -f "$P" ] && sed -i 's/"exit_type":"Crashed"/"exit_type":"Normal"/; s/"exited_cleanly":false/"exited_cleanly":true/' "$P"
-# Start page: Chrome's own New Tab page. The bookmarks bar is on: a new profile starts with that preference, an
+# The bookmarks bar is on: a new profile starts with that preference, an
 # existing profile gets it once if it never had a bookmark_bar setting.
 mkdir -p "$S/profile/Default"
 # TV Tools (ext/tvtools, id fixed by the "key" in its manifest) is pinned to the toolbar once, so the remote reaches
@@ -240,7 +247,15 @@ if [ -x "$B/chrome" ]; then
 		( GMB=12 GST=25 GSW=8000 GHI=100 n=0 lf= lu= lw= cool=0 near=0
 		  while sleep 1; do
 			kill -0 $$ 2>/dev/null || exit 0
-			a=0; while read -r k v _; do [ "$k" = MemAvailable: ] && { a=$((v / 1024)); break; }; done < /proc/meminfo
+			# A missing MemAvailable on old kernels is unknown. Keep the
+			# sustained stall/swap path but skip the immediate low-RAM kill.
+			a=0 known=0
+			while read -r k v _; do
+				[ "$k" = MemAvailable: ] || continue
+				case "$v" in ''|*[!0-9]*) break ;; esac
+				a=$((v / 1024)) known=1
+				break
+			done < /proc/meminfo
 			f=; while read -r k _ _ _ t; do [ "$k" = full ] && f=${t#total=}; done < /proc/pressure/memory
 			w=; while read -r k v; do [ "$k" = pswpin ] && { w=$v; break; }; done < /proc/vmstat
 			read -r u _ < /proc/uptime; u=${u%.*}${u#*.}   # centiseconds
@@ -253,11 +268,11 @@ if [ -x "$B/chrome" ]; then
 			if [ "$a" -lt $GHI ] && { [ "$s" -ge $GST ] || [ "$sw" -ge $GSW ]; }; then n=$((n + 1)); else n=0; fi
 			[ $near -gt 0 ] && near=$((near - 1))
 			if [ $near = 0 ] && { [ "$s" -ge 10 ] || [ "$sw" -ge 4000 ]; }; then
-				echo "$(date '+%F %T') near: MemAvailable $a MB, stall $s%, swap-in $sw pages/s" >> "$T/guard.log"; near=5
+				echo "$(date '+%F %T') near: MemAvailable $a MB (known=$known), stall $s%, swap-in $sw pages/s" >> "$T/guard.log"; near=5
 				[ "$(wc -l < "$T/guard.log")" -gt 400 ] && { tail -n 200 "$T/guard.log" > "$T/guard.tmp"; mv -f "$T/guard.tmp" "$T/guard.log"; }
 			fi
 			[ $cool -gt 0 ] && { cool=$((cool - 1)); continue; }
-			[ "$a" -lt $GMB ] || [ $n -ge 4 ] || continue
+			{ [ "$known" = 1 ] && [ "$a" -lt $GMB ]; } || [ $n -ge 4 ] || continue
 			big= bk=0
 			for c in /proc/[0-9]*; do
 				[ "$c/exe" -ef "$B/chrome" ] || continue
@@ -268,7 +283,7 @@ if [ -x "$B/chrome" ]; then
 			done
 			[ -n "$big" ] || continue
 			kill -9 "$big" 2>/dev/null
-			echo "$(date '+%F %T') killed renderer $big ($((bk / 1024)) MB RAM+swap): MemAvailable $a MB, stall $s%, swap-in $sw pages/s, $n s" >> "$T/guard.log"
+			echo "$(date '+%F %T') killed renderer $big ($((bk / 1024)) MB RAM+swap): MemAvailable $a MB (known=$known), stall $s%, swap-in $sw pages/s, $n s" >> "$T/guard.log"
 			n=0 cool=10
 		  done ) </dev/null >/dev/null 2>&1 &
 	fi
@@ -277,18 +292,86 @@ if [ -x "$B/chrome" ]; then
 	# 720p30 without. The installed ext/ is read-only, so TV Tools runs from a copy in the data folder (refreshed when the
 	# app version changes); the manifest "key" keeps its extension id.
 	EXT=$S/ext/tvtools
+	# Memory profile (TV Tools 2.7.0, README "Memory profiles"). Full: Chrome's New Tab page. Medium: TV Tools' New Tab
+	# page, which runs in TV Tools' own renderer (2 renderers fewer, about 45 MB less at start on a 43UR7500). Saver:
+	# Medium plus V8 lite mode and TV Tools' page tweaks (Lite mode before 1.1.35), patch 0079's cleanup after
+	# leaving a large page, the timed cache trim from 250 MB free, and tab unloading after 10 minutes.
+	# TV Tools' "Memory profile" setting picks one, or Auto (default). Auto starts from the TV's total memory and only
+	# moves to a lighter profile, never back by itself: after the last session was killed within 90 s of its start, or
+	# after two starts in a row with less free memory than the profile needs. webOS closes apps below 120 MB free
+	# (LaunchThreshold in memorymanager-conf.json: 120 MB in webOS 4.5, 5, 6 and 10.3.2); a start costs about
+	# 125 MB with Chrome's New Tab page and 80 MB with TV Tools' page, plus room for the first site. The state is in
+	# $S/memprofile; choosing Auto again in TV Tools starts over. media.opts "memprofile=full|medium|saver" (tests).
+	LX="$S/profile/Default/Local Extension Settings/$TVT"
+	tvs() { # $1 key, $2 values (regex): the newest value TV Tools saved, from its storage (LevelDB files; readable in
+		# .ldb tables only with patch 0071). A .log keeps writes in order, a table sorts versions of a key newest first.
+		local f v pick
+		for f in $(cd "$LX" 2>/dev/null && ls -t -- *.log *.ldb 2>/dev/null); do
+			pick="tail -n 1"; case "$f" in *.ldb) pick="head -n 1" ;; esac
+			grep -a -q -E '"(memProfile|lite)":' "$LX/$f" 2>/dev/null || continue   # the newest file with settings
+			v=$(grep -a -o -E "\"$1\":($2)" "$LX/$f" 2>/dev/null | $pick)
+			v=${v#*:}; echo "$v" | tr -d '"'
+			return
+		done
+	}
+	SET=$(tvs memProfile '"(auto|full|medium|saver)"')
+	if [ -z "$SET" ]; then   # settings saved before TV Tools 2.7.0: Lite mode On = Saver, Off = Full
+		case "$(tvs lite '"(auto|on|off)"|true|false')" in on|true) SET=saver ;; off) SET=full ;; *) SET=auto ;; esac
+	fi
+	TOTAL=0; FREE=
+	while read -r k v _; do case "$k" in MemTotal:) TOTAL=$((v / 1024)) ;; MemAvailable:) FREE=$((v / 1024)) ;; esac
+	done < /proc/meminfo
+	MP=$S/memprofile
+	mp() { sed -n "s/^$1=//p" "$MP" 2>/dev/null | head -n 1; }
+	rank() { case "$1" in full) echo 0 ;; medium) echo 1 ;; saver) echo 2 ;; *) echo -1 ;; esac; }
+	pname() { case "$1" in 0) echo full ;; 1) echo medium ;; *) echo saver ;; esac; }
+	need() { case "$1" in 0) echo 300 ;; 1) echo 220 ;; *) echo 0 ;; esac; }   # MB free a start needs
+	BASE=2; [ "$TOTAL" -ge 1000 ] && BASE=1; [ "$TOTAL" -ge 1700 ] && BASE=0
+	LVL=$(rank "$(mp level)"); WHY=$(mp why); LOW=$(mp low); LOW=${LOW:-0}; PSTART=$(mp start)
+	if [ "$LVL" -lt 0 ] || { [ "$SET" = auto ] && [ "$(mp set)" != auto ]; }; then LVL=$BASE WHY="$TOTAL MB RAM" LOW=0; fi
+	if [ "$SET" = auto ]; then
+		[ "$LVL" -lt "$BASE" ] && LVL=$BASE WHY="$TOTAL MB RAM"
+		up=$((PREV_END - ${PSTART:-0}))
+		if [ -n "$PREV_KILLED" ] && [ -n "$PSTART" ] && [ -n "$PREV_END" ] && [ $up -ge -60 ] && [ $up -lt 90 ] &&
+		   [ "$LVL" -lt 2 ]; then
+			LVL=$((LVL + 1)) WHY="the last start was closed for memory" LOW=0
+		elif [ -n "$FREE" ] && [ "$LVL" -lt 2 ] && [ "$FREE" -lt "$(need $LVL)" ]; then
+			LOW=$((LOW + 1))
+			if [ $LOW -ge 2 ]; then
+				t=1; [ "$FREE" -lt "$(need 1)" ] && t=2; [ $t -le $LVL ] && t=$((LVL + 1))
+				LVL=$t WHY="$FREE MB free at start" LOW=0
+			fi
+		else
+			LOW=0
+		fi
+		PROFILE=$(pname $LVL)
+	else
+		PROFILE=$SET
+	fi
+	{ echo "level=$(pname $LVL)"; echo "why=$WHY"; echo "low=$LOW"; echo "start=$(date +%s)"; echo "set=$SET"
+	} > "$MP.tmp" 2>/dev/null && mv -f "$MP.tmp" "$MP"
+	[ "$SET" = auto ] || WHY="set in TV Tools"
+	M=$(grep -o -E 'memprofile=(full|medium|saver)' "$T/media.opts" 2>/dev/null | tail -n 1)
+	[ -n "$M" ] && PROFILE=${M#*=} WHY="media.opts"
+	SAVER=; [ "$PROFILE" = saver ] && SAVER=1
+	echo "profile $PROFILE ($WHY; setting $SET, $TOTAL MB RAM, ${FREE:-unknown} MB free at start)" > "$T/profile.txt"
+	# Full uses Chrome's New Tab page (also with media.opts "newtab=classic" or "ntpbar=on"). Never edit the IPK.
+	CLASSIC=; [ "$PROFILE" = full ] && CLASSIC=classic
+	grep -qxE 'newtab=classic|ntpbar=on' "$T/media.opts" 2>/dev/null && CLASSIC=classic
+	# Chrome keeps the last New Tab override after the unpacked manifest changes: remove TV Tools' (and only that)
+	# for Chrome's page.
+	if [ -n "$CLASSIC" ] && [ -f "$P" ]; then
+		sed -i 's|"chrome_url_overrides":{"newtab":\[{"active":true,"entry":"chrome-extension://'"$TVT"'/home\.html"}\]}|"chrome_url_overrides":{"newtab":[]}|g' "$P"
+	fi
 	# refreshed when the app version changes or the shipped extension differs from the copy (e.g. a patched ext/)
 	V=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$D/appinfo.json")
 	X=$(ls -lnR "$D/ext/tvtools" 2>/dev/null | tr -s ' ' | tr '\n' ';')   # sizes and times (no md5sum in the jail)
-	if [ "$(cat "$S/ext/.version" 2>/dev/null)" != "$V $X" ] || [ ! -f "$EXT/manifest.json" ]; then
-		# A new TV Tools version needs a new service worker registration. Chrome keeps the worker it registered
-		# first (registering the same script URL again returns the old registration), so a changed bg.js never ran.
-		# Without a registration Chrome registers the shipped bg.js. Sites' service workers register again on their
-		# next visit.
-		TVO=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$EXT/manifest.json" 2>/dev/null)
-		TVN=$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$D/ext/tvtools/manifest.json" 2>/dev/null)
-		[ "$TVO" != "$TVN" ] && rm -rf "$S/profile/Default/Service Worker"
-		rm -rf "$S/ext" && mkdir -p "$S/ext" && cp -r "$D/ext/tvtools" "$EXT" && echo "$V $X" > "$S/ext/.version" ||
+	if [ "$(cat "$S/ext/.version" 2>/dev/null)" != "$V $X $CLASSIC" ] || [ ! -f "$EXT/manifest.json" ]; then
+		# TV Tools now registers a versioned worker URL. Preserve websites'
+		# service worker registrations and Cache Storage across the upgrade.
+		rm -rf "$S/ext" && mkdir -p "$S/ext" && cp -r "$D/ext/tvtools" "$EXT" &&
+			{ [ -z "$CLASSIC" ] || sed -i '/"chrome_url_overrides":/d' "$EXT/manifest.json"; } &&
+			echo "$V $X $CLASSIC" > "$S/ext/.version" ||
 			EXT=$D/ext/tvtools
 	fi
 	# Free memory for TV Tools (2.5.0): its "Unload background tabs" Auto unloads the least recently used background tab
@@ -336,7 +419,7 @@ if [ -x "$B/chrome" ]; then
 		rm -rf "$CL.prev"; [ -d "$CL" ] && mv "$CL" "$CL.prev"; mkdir -p "$CL"
 		( save() {
 			tail -n 400 "$T/browser.log" > "$CL/browser.log" 2>/dev/null; cp -f "$T/media.log" "$CL/media.log" 2>/dev/null
-			cp -f "$T/mem.txt" "$CL/mem.txt" 2>/dev/null; cp -f "$T/guard.log" "$CL/guard.log" 2>/dev/null; cp -f "$T/session.txt" "$CL/session.txt" 2>/dev/null; cp -f "$T/country.txt" "$CL/country.txt" 2>/dev/null
+			cp -f "$T/mem.txt" "$CL/mem.txt" 2>/dev/null; cp -f "$T/guard.log" "$CL/guard.log" 2>/dev/null; cp -f "$T/session.txt" "$CL/session.txt" 2>/dev/null; cp -f "$T/country.txt" "$CL/country.txt" 2>/dev/null; cp -f "$T/profile.txt" "$CL/profile.txt" 2>/dev/null
 		  }
 		  : > "$T/mem.txt"; m=0
 		  while sleep 60; do
@@ -359,48 +442,20 @@ if [ -x "$B/chrome" ]; then
 	if [ "$CN_NDL_API" = old ]; then
 		H264=true; grep -q '^bad' "$T/hw.state" 2>/dev/null && HW=false
 	fi
-	# Lite mode (1.1.1). TV Tools' "Lite mode" setting is Auto (default), On or Off. On: V8 lite mode (no optimizing
-	# compilers, less memory per script, slower JavaScript; a Proton sign-in went from 296 to ~140 MB in one renderer)
-	# and TV Tools' page tweaks (no animations, lazy images, no muted autoplay). Auto: both when the TV has less than
-	# 200 MB free as Chrome starts (2026-11-22: only when it is really needed; lite costs ~26% JS speed in
-	# Speedometer 3.1, 0.844 -> 0.626 on a 43UR7500, which has 190-380 MB free at start). V8 flags are set at
-	# start, so a change applies the next time the browser opens. The setting is read from TV Tools' storage (the
-	# newest "lite" entry in its LevelDB files; nothing readable = Auto). media.opts "js=lite" / "js=full" override it
-	# (tests). The decision goes to TV Tools in hw.json ("lowmem", "freeMB") and to $T/lite.txt.
-	LITE_SET=auto
-	LX="$S/profile/Default/Local Extension Settings/$TVT"
-	for f in $(cd "$LX" 2>/dev/null && ls -t -- *.log *.ldb 2>/dev/null); do
-		# Readable in .ldb tables only with patch 0071 (no compression). A .log keeps writes in order, so its
-		# newest value is the last match. A table sorts the versions of one key newest first.
-		PICK="tail -n 1"; case "$f" in *.ldb) PICK="head -n 1" ;; esac
-		v=$(grep -a -o -E '"lite":("(auto|on|off)"|true|false)' "$LX/$f" 2>/dev/null | $PICK)
-		[ -n "$v" ] || continue
-		case "$v" in *'"on"'|*true) LITE_SET=on ;; *'"off"') LITE_SET=off ;; esac
-		break
-	done
-	grep -q 'js=lite' "$T/media.opts" 2>/dev/null && LITE_SET=on
-	grep -q 'js=full' "$T/media.opts" 2>/dev/null && LITE_SET=off
-	FREE=0; while read -r k v _; do [ "$k" = MemAvailable: ] && { FREE=$((v / 1024)); break; }; done < /proc/meminfo
-	LOWMEM=false; [ "$FREE" -lt 200 ] && LOWMEM=true
-	# a media.opts override sets TV Tools' page tweaks too (its Auto follows "lowmem"), so js=lite / js=full switch
-	# both parts of lite mode (before: js=full left the page tweaks to free memory, tests were not comparable)
+	# V8 lite mode (no optimizing compilers, less memory per script, slower JavaScript: a Proton sign-in went from 296 to
+	# about 140 MB in one renderer; Speedometer 3.1 0.844 -> 0.626 on a 43UR7500) and TV Tools' page tweaks (no
+	# animations, lazy images, no muted autoplay) are part of Saver. "lowmem" in hw.json tells TV Tools. media.opts
+	# "js=lite" / "js=full" switch both (tests).
+	LOWMEM=false; [ -n "$SAVER" ] && LOWMEM=true
 	grep -q 'js=lite' "$T/media.opts" 2>/dev/null && LOWMEM=true
 	grep -q 'js=full' "$T/media.opts" 2>/dev/null && LOWMEM=false
-	JS_LITE=
-	case "$LITE_SET" in on) JS_LITE=" --lite-mode" ;; auto) [ $LOWMEM = true ] && JS_LITE=" --lite-mode" ;; esac
+	JS_LITE=; [ $LOWMEM = true ] && JS_LITE=" --lite-mode"
 	# Screen saver (TV Tools 2.6.0, issue #45): "Off" keeps the TV's screen saver away while the browser is in front. The
 	# launcher's screen saver guard reads $T/keepscreen.json. It starts with the saved setting (TV Tools' storage, read as
 	# for Lite mode above: every save holds all settings), and TV Tools changes it while the browser runs through the
 	# launcher as its native messaging host (bin/run, cnrun.c tvtools_host; host manifest below). TV Tools reads the
 	# file back through $EXT/keepscreen.json.
-	KEEP=false
-	for f in $(cd "$LX" 2>/dev/null && ls -t -- *.log *.ldb 2>/dev/null); do
-		PICK="tail -n 1"; case "$f" in *.ldb) PICK="head -n 1" ;; esac
-		grep -a -q -E '"lite":' "$LX/$f" 2>/dev/null || continue   # the newest file with saved settings
-		v=$(grep -a -o -E '"screenSaver":"(auto|off)"' "$LX/$f" 2>/dev/null | $PICK)
-		[ "$v" = '"screenSaver":"off"' ] && KEEP=true
-		break
-	done
+	KEEP=false; [ "$(tvs screenSaver '"(auto|off)"')" = off ] && KEEP=true
 	echo "{\"keepScreenOn\": $KEEP}" > "$T/keepscreen.json"
 	ln -sf "$T/keepscreen.json" "$EXT/keepscreen.json" 2>/dev/null
 	# Chrome looks for native messaging hosts in <user data dir>/NativeMessagingHosts. Only with the launcher as bin/run
@@ -411,8 +466,7 @@ if [ -x "$B/chrome" ]; then
 		mkdir -p "$NMH" 2>/dev/null
 		[ "$(cat "$NMH/io.github.sarahahzub.tvtools.json" 2>/dev/null)" = "$NMJ" ] || echo "$NMJ" > "$NMH/io.github.sarahahzub.tvtools.json" 2>/dev/null
 	fi
-	echo "lite setting $LITE_SET, ${FREE} MB free at start, V8 lite mode $([ -n "$JS_LITE" ] && echo on || echo off)" > "$T/lite.txt"
-	HWJ="{\"hardware\": $HW, \"h264\": $H264, \"lowmem\": $LOWMEM, \"freeMB\": $FREE}"
+	HWJ="{\"hardware\": $HW, \"h264\": $H264, \"lowmem\": $LOWMEM, \"freeMB\": ${FREE:-0}, \"profile\": \"$PROFILE\", \"why\": \"$WHY\"}"
 	[ "$(cat "$EXT/hw.json" 2>/dev/null)" = "$HWJ" ] || echo "$HWJ" > "$EXT/hw.json" 2>/dev/null
 	# A failure during this session: switch hw.json to software too (TV Tools reads it when its worker starts again).
 	# $$ becomes Chrome's pid after the exec below, so the watcher ends with Chrome.
@@ -484,6 +538,16 @@ if [ -x "$B/chrome" ]; then
 	echo "hdr $CN_TV_HDR ($HDR_FROM)" > "$T/hdr.txt"
 	# Screen saver: patch 0049 writes the number of playing media sessions to $CN_PLAYSTATE_FILE; the launcher's screen
 	# saver guard answers webOS's screen saver requests from it.
+	# Patch 0079 (Saver): one V8 collection 3 s after leaving a page with a large script heap, never during playback.
+	# It frees 30-40 MB after YouTube but pauses the page for 50-60 ms. media.opts "navtrim=on" / "navtrim=off".
+	# Patch 0080 (every profile): the browser reads $EXT/mem.json and wakes TV Tools' worker for its memory check only
+	# below 100 MB free. media.opts "maintenance=classic" wakes it every 30 s as before.
+	unset CN_WEBOS_NAV_RECLAIM CN_TVTOOLS_MEMORY
+	NAV=$SAVER
+	grep -qx 'navtrim=on' "$T/media.opts" 2>/dev/null && NAV=1
+	grep -qx 'navtrim=off' "$T/media.opts" 2>/dev/null && NAV=
+	[ -n "$NAV" ] && export CN_WEBOS_NAV_RECLAIM=1
+	grep -qx 'maintenance=classic' "$T/media.opts" 2>/dev/null || export CN_TVTOOLS_MEMORY="$EXT/mem.json"
 	export CN_PLAYSTATE_FILE=$T/playstate
 	echo 0 > "$CN_PLAYSTATE_FILE"
 	# Memory pressure (patch 0064): a 1.25 GB TV (580 MB of it reserved for video) runs Chrome at 40-90 MB free. With
@@ -491,6 +555,9 @@ if [ -x "$B/chrome" ]; then
 	# collection and cache purge in every renderer, which pulled swapped pages back in (thousands of pages a second)
 	# and dropped buffered video. Here it reacts only when memory is really short.
 	export CN_MEM_MODERATE_MB=${CN_MEM_MODERATE_MB:-50} CN_MEM_CRITICAL_MB=${CN_MEM_CRITICAL_MB:-20}
+	# Saver: patch 0070's timed cache trim from 250 MB free instead of 200, so it starts well above webOS's 120 MB line.
+	# The pressure levels stay: higher ones made Chrome purge all the time on a 1.25 GB TV (above).
+	[ -n "$SAVER" ] && export CN_MEM_PURGE_MB=${CN_MEM_PURGE_MB:-250}
 	# media.opts "mempressure=off" (test, 2026-11-21): thresholds of 1 MB, so patch 0064 never reports pressure. For
 	# checking whether the toolbar area going black for a moment under memory load comes from Chrome's purge on
 	# memory pressure. Also turns off patch 0070's timed purge.
@@ -500,8 +567,18 @@ if [ -x "$B/chrome" ]; then
 	# AimEnabled, AllowAiModeMatches, OmniboxMiaZPS off (1.1.0, issue #26): no "AI Mode" button or suggestions in the
 	# address bar or the New Tab page's search box. AimEnabled is the switch the AI Mode eligibility check reads for
 	# both. Google search itself stays as it is.
+	# Patch 0078: the storage service on the browser's IO thread instead of its own process (every profile).
+	# media.opts "storage=separate" keeps the separate process.
+	# NtpOneGoogleBar off: Chrome's New Tab page without the Google bar, whose sign-in can't work without Google API
+	# keys (an extra renderer). NtpFooter off with TV Tools' page: the footer starts a renderer even there. media.opts
+	# "ntpbar=on" shows Chrome's page with both.
+	STORAGE_FLAG=--webos-in-process-storage
+	grep -qx 'storage=separate' "$T/media.opts" 2>/dev/null && STORAGE_FLAG=
+	NTP_OFF=,NtpOneGoogleBar
+	[ -n "$CLASSIC" ] || NTP_OFF=$NTP_OFF,NtpFooter
+	grep -qx 'ntpbar=on' "$T/media.opts" 2>/dev/null && NTP_OFF=
 	exec "$B/chrome" \
-		--load-extension="$EXT" \
+		--load-extension="$EXT" $STORAGE_FLAG \
 		--mse-video-buffer-size-limit-mb=40 --mse-audio-buffer-size-limit-mb=6 \
 		--ozone-platform=wayland --no-sandbox --no-zygote $APPID_FLAGS \
 		--user-data-dir="$S/profile" --disk-cache-dir="$S/cache" --disk-cache-size=33554432 \
@@ -513,7 +590,7 @@ if [ -x "$B/chrome" ]; then
 		--mem-pressure-gpu-cache-size-reduction-factor=4 \
 		--disable-component-extensions-with-background-pages --disable-background-networking --num-raster-threads=1 \
 		--enable-features=NetworkServiceInProcess2$OMNI_ON $OMNI_TRIAL \
-		--disable-features=Translate,OptimizationHints,MediaRouter,BackForwardCache,Vulkan,ContextualTasks,ContextualTasksContext,ContextualTasksSidePanel,PreloadTopChromeWebUI,SpareRendererForSitePerProcess,SpareRenderer,OptimizationGuideModelDownloading,IsolateOrigins,site-per-process,WebUIToolbar,WebUIToolbarWebView,WebUIToolbarInternalWebView,WebUIReloadButton,WebUILocationBar,AudioServiceOutOfProcess,WebUIOmniboxPopup,WebUIOmniboxAimPopup,WebUIOmniboxFullPopup,DisableLoadExtensionCommandLineSwitch,HardwareMediaKeyHandling,NetworkTimeServiceQuerying,AimEnabled,AllowAiModeMatches,OmniboxMiaZPS$OMNI_OFF$WEBGPU_OFF $SYNC_OFF \
+		--disable-features=Translate,OptimizationHints,MediaRouter,BackForwardCache,Vulkan,ContextualTasks,ContextualTasksContext,ContextualTasksSidePanel,PreloadTopChromeWebUI,SpareRendererForSitePerProcess,SpareRenderer,OptimizationGuideModelDownloading,IsolateOrigins,site-per-process,WebUIToolbar,WebUIToolbarWebView,WebUIToolbarInternalWebView,WebUIReloadButton,WebUILocationBar,AudioServiceOutOfProcess,WebUIOmniboxPopup,WebUIOmniboxAimPopup,WebUIOmniboxFullPopup,DisableLoadExtensionCommandLineSwitch,HardwareMediaKeyHandling,NetworkTimeServiceQuerying,AimEnabled,AllowAiModeMatches,OmniboxMiaZPS$NTP_OFF$OMNI_OFF$WEBGPU_OFF $SYNC_OFF \
 		--js-flags="--max-old-space-size=192 --optimize-for-size$JS_LITE" \
 		--no-first-run --no-default-browser-check --disable-component-update --disable-breakpad \
 		--password-store=basic --autoplay-policy=no-user-gesture-required \
