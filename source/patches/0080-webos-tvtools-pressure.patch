@@ -1,0 +1,85 @@
+# why: TV Tools' 30 s memory check (tab unloading below 100 MB free) started its service worker, and so its
+# renderer, every 30 s. With CN_TVTOOLS_MEMORY (run.sh: every memory profile), the browser reads the same sample
+# (mem.json, written by run.sh every 5 s) and delivers the "tvtools-pressure" alarm only below 100 MB free, or when
+# the sample is missing or unreadable. TV Tools' other alarms are delivered as before.
+diff --git a/src/extensions/browser/api/alarms/alarm_manager.cc b/src/extensions/browser/api/alarms/alarm_manager.cc
+--- a/src/extensions/browser/api/alarms/alarm_manager.cc
++++ b/src/extensions/browser/api/alarms/alarm_manager.cc
+@@ -5,6 +5,14 @@
+ #include "extensions/browser/api/alarms/alarm_manager.h"
+
+ #include <stddef.h>
++
++#if defined(OS_WEBOS)
++#include <stdlib.h>
++
++#include "base/files/file_util.h"
++#include "base/json/json_reader.h"
++#include "base/task/thread_pool.h"
++#endif
+
+ #include <algorithm>
+ #include <memory>
+@@ -46,6 +54,19 @@
+   return base::Days(1);
+ }
+
++#if defined(OS_WEBOS)
++// The same atomic tmpfs snapshot the extension reads. Treat missing, invalid
++// or zero values as unknown so the worker can do the original check.
++bool WebosNeedsPressureCheck(base::FilePath sample) {
++  std::string json;
++  if (!base::ReadFileToStringWithMaxSize(sample, &json, 128)) {
++    return true;
++  }
++  auto dict = base::JSONReader::ReadDict(json, base::JSON_PARSE_RFC);
++  return !dict || dict->FindInt("availMB").value_or(0) < 100;
++}
++#endif
++
+ class DefaultAlarmDelegate : public AlarmManager::Delegate {
+  public:
+   explicit DefaultAlarmDelegate(content::BrowserContext* context)
+@@ -55,6 +76,30 @@
+   void OnAlarm(const ExtensionId& extension_id, const Alarm& alarm) override {
+     base::ListValue args;
+     args.Append(alarm.js_alarm->ToValue());
++#if defined(OS_WEBOS)
++    if (extension_id == "ikkplgnegbekkbamfelhaeahnaddgnma" &&
++        alarm.js_alarm->name == "tvtools-pressure") {
++      const char* sample = getenv("CN_TVTOOLS_MEMORY");
++      if (sample && *sample) {
++        base::ThreadPool::PostTaskAndReplyWithResult(
++            FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
++            base::BindOnce(&WebosNeedsPressureCheck, base::FilePath(sample)),
++            base::BindOnce(&DefaultAlarmDelegate::DispatchIfNeeded,
++                           weak_factory_.GetWeakPtr(), extension_id,
++                           std::move(args)));
++        return;
++      }
++    }
++#endif
++    DispatchIfNeeded(extension_id, std::move(args), true);
++  }
++
++ private:
++  void DispatchIfNeeded(const ExtensionId& extension_id, base::ListValue args,
++                        bool needed) {
++    if (!needed) {
++      return;
++    }
+     auto event = std::make_unique<Event>(events::ALARMS_ON_ALARM,
+                                          alarms::OnAlarm::kEventName,
+                                          std::move(args), browser_context_);
+@@ -62,8 +107,10 @@
+         ->DispatchEventToExtension(extension_id, std::move(event));
+   }
+
+- private:
+   raw_ptr<content::BrowserContext> browser_context_;
++#if defined(OS_WEBOS)
++  base::WeakPtrFactory<DefaultAlarmDelegate> weak_factory_{this};
++#endif
+ };
+
+ // Creates a TimeDelta from a delay as specified in the API.

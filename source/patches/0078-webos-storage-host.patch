@@ -1,0 +1,30 @@
+# why: The storage service (local storage, IndexedDB, caches) kept a utility process of its own running on the TV
+# (25 MB resident on a 43UR7500). --webos-in-process-storage (run.sh, every memory profile) selects Chromium's
+# existing in-process host, the one single-process mode uses, on the browser's IO thread. The database format and
+# the renderers stay the same; a crash in the storage service now closes the browser.
+diff --git a/src/content/browser/storage_partition_impl.cc b/src/content/browser/storage_partition_impl.cc
+--- a/src/content/browser/storage_partition_impl.cc
++++ b/src/content/browser/storage_partition_impl.cc
+@@ -244,12 +244,16 @@
+         GetContentClient()
+             ->browser()
+             ->GetSandboxedStorageServiceDataDirectory();
+-    const bool single_process_mode =
+-        base::CommandLine::ForCurrentProcess()->HasSwitch(
+-            switches::kSingleProcess);
+-    const bool oop_storage_enabled = !sandboxed_data_dir.empty() &&
+-                                     !single_process_mode &&
+-                                     !g_force_in_process_storage_service;
++    const auto* command_line = base::CommandLine::ForCurrentProcess();
++    bool in_process = g_force_in_process_storage_service ||
++                      command_line->HasSwitch(switches::kSingleProcess);
++#if defined(OS_WEBOS)
++    // chromium-native (patch 0078): the IO-thread storage host on the TV.
++    // Renderers still run separately. media.opts "storage=separate" opts out.
++    in_process |= command_line->HasSwitch("webos-in-process-storage");
++#endif
++    const bool oop_storage_enabled =
++        !sandboxed_data_dir.empty() && !in_process;
+     if (oop_storage_enabled) {
+       DCHECK(sandboxed_data_dir.IsAbsolute())
+           << "Storage Service data directory must be an absolute path, but \""

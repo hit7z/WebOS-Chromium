@@ -1,0 +1,150 @@
+# why: The TV's one renderer is reused for the next site, and V8 kept a large site's heap after leaving it (YouTube:
+# 26 MB still in use on the next small page, 41 s later). With CN_WEBOS_NAV_RECLAIM (run.sh: the Saver memory
+# profile), 3 s after the next page has loaded, one V8 collection runs in that renderer only: when the page left had
+# at least 24 MB, the new page is small, nothing plays, and the last collection was 45 s or more before. It frees
+# 30-40 MB after YouTube on a 43UR7500 and pauses the page for 50-60 ms. Logged as "cn-nav:".
+diff --git a/src/content/renderer/render_frame_impl.cc b/src/content/renderer/render_frame_impl.cc
+--- a/src/content/renderer/render_frame_impl.cc
++++ b/src/content/renderer/render_frame_impl.cc
+@@ -3,6 +3,14 @@
+ // found in the LICENSE file.
+
+ #include "content/renderer/render_frame_impl.h"
++
++#if defined(OS_WEBOS)
++#include <stdio.h>
++#include <stdlib.h>
++
++#include "third_party/blink/public/web/web_element.h"
++#include "v8/include/v8-statistics.h"
++#endif
+
+ #include <algorithm>
+ #include <memory>
+@@ -318,6 +326,39 @@
+
+ #if defined(OS_WEBOS)
+ const int kExtraCharsBeforeAndAfterSelection = 500;
++
++// Renderer main thread only. A new document can get a different RenderFrameImpl
++// in the same process. Never retain a frame or isolate across that transition.
++struct WebosNavigationReclaim {
++  base::TimeTicks released;
++  base::TimeTicks collected;
++  uint64_t allocated = 0;
++  size_t previous_bytes = 0;
++  unsigned generation = 0;
++};
++
++WebosNavigationReclaim& NavigationReclaimState() {
++  static WebosNavigationReclaim state;
++  return state;
++}
++
++size_t WebosHeapBytes(v8::Isolate* isolate) {
++  v8::HeapStatistics stats;
++  isolate->GetHeapStatistics(&stats);
++  return stats.used_heap_size() + stats.external_memory();
++}
++
++bool WebosPlaybackIdle() {
++  const char* path = getenv("CN_PLAYSTATE_FILE");
++  FILE* file = path ? fopen(path, "re") : nullptr;
++  if (!file) {
++    return false;
++  }
++  int playing = -1;
++  const bool idle = fscanf(file, "%d", &playing) == 1 && playing == 0;
++  fclose(file);
++  return idle;
++}
+ #else
+ const int kExtraCharsBeforeAndAfterSelection = 100;
+ #endif
+@@ -4271,6 +4312,61 @@
+                          frame_->IsOutermostMainFrame());
+   }
+
++#if defined(OS_WEBOS)
++  auto& reclaim = NavigationReclaimState();
++  if (IsMainFrame() && reclaim.previous_bytes >= 24 * 1024 * 1024 &&
++      base::TimeTicks::Now() - reclaim.released < base::Seconds(30)) {
++    const size_t previous = std::exchange(reclaim.previous_bytes, 0u);
++    GetTaskRunner(blink::TaskType::kInternalDefault)->PostDelayedTask(
++        FROM_HERE,
++        base::BindOnce(
++            [](base::WeakPtr<RenderFrameImpl> frame, unsigned generation,
++               size_t old_bytes) {
++              auto& state = NavigationReclaimState();
++              const auto now = base::TimeTicks::Now();
++              if (!frame || !frame->GetWebFrame() ||
++                  generation != state.generation ||
++                  frame->GetWebFrame()->IsLoading() ||
++                  now - state.released > base::Seconds(35) ||
++                  (!state.collected.is_null() &&
++                   now - state.collected < base::Seconds(45)) ||
++                  !WebosPlaybackIdle()) {
++                return;
++              }
++              auto* isolate = frame->GetAgentGroupScheduler().Isolate();
++              v8::HeapStatistics stats;
++              isolate->GetHeapStatistics(&stats);
++              const size_t bytes =
++                  stats.used_heap_size() + stats.external_memory();
++              // The live size can stay flat when new content replaces the old
++              // heap. Count allocations too, including objects already freed.
++              if (bytes < 12 * 1024 * 1024 ||
++                  bytes > old_bytes + 8 * 1024 * 1024 ||
++                  stats.total_allocated_bytes() < state.allocated ||
++                  stats.total_allocated_bytes() - state.allocated >
++                      8 * 1024 * 1024) {
++                return;
++              }
++              // Muted media can be invisible to the native playback signal.
++              auto document = frame->GetWebFrame()->GetDocument();
++              if (!document.IsActive() ||
++                  document.QuerySelector(
++                      blink::WebString::FromAscii("video, audio"))) {
++                return;
++              }
++              state.collected = now;
++              isolate->MemoryPressureNotification(
++                  v8::MemoryPressureLevel::kCritical);
++              LOG(ERROR) << "cn-nav: V8 bytes " << bytes << " -> "
++                           << WebosHeapBytes(isolate) << " in "
++                           << (base::TimeTicks::Now() - now).InMilliseconds()
++                           << " ms";
++            },
++            weak_factory_.GetWeakPtr(), reclaim.generation, previous),
++        base::Seconds(3));
++  }
++#endif
++
+   for (auto& observer : observers_)
+     observer.DidFinishLoad();
+ }
+@@ -4941,6 +5037,24 @@
+
+ void RenderFrameImpl::WillReleaseScriptContext(v8::Local<v8::Context> context,
+                                                int world_id) {
++#if defined(OS_WEBOS)
++  if (world_id == ISOLATED_WORLD_ID_GLOBAL && IsMainFrame() &&
++      getenv("CN_WEBOS_NAV_RECLAIM")) {
++    auto& state = NavigationReclaimState();
++    ++state.generation;
++    const auto now = base::TimeTicks::Now();
++    const bool rapid = !state.released.is_null() &&
++                       now - state.released < base::Seconds(6);
++    v8::HeapStatistics stats;
++    GetAgentGroupScheduler().Isolate()->GetHeapStatistics(&stats);
++    const size_t bytes = stats.used_heap_size() + stats.external_memory();
++    if (bytes >= 24 * 1024 * 1024) {
++      state.released = now;
++    }
++    state.allocated = stats.total_allocated_bytes();
++    state.previous_bytes = rapid ? 0 : bytes;
++  }
++#endif
+   for (auto& observer : observers_)
+     observer.WillReleaseScriptContext(context, world_id);
+ }
