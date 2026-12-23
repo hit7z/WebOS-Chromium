@@ -17,6 +17,10 @@
 //   WINID (browser)   window id Chrome exported from its own window surface -> used for SetWindowId; LSM shows
 //                     a video window only when it belongs to the app window (ours alone stayed black)
 //   VSIZE (to browser) uint32 w,h of the stream on every OPEN, so the browser sets the plane's source region
+//   LIVE  (renderer)  token, before the OPEN of live video (patch 0108), see "live video" below. Answer: LIVE when
+//                     LG's player has loaded (frames may come now), or LOST
+//   LOST  (to renderer) zero length: the decoder isn't free, or another video has taken it
+//   KEY   (to renderer) zero length: LG's player refused a frame of live video, a key frame is needed
 //   NOHW  (to renderer) zero length: an NDL call failed, hardware video is off for the rest of this session (webOS 4 only)
 // pts_ms is the renderer's presentation time in ms since its OPEN. The renderer paces sending (small lead).
 // webOS 4 has NDL API 1 (no Load, no SetWindowId, no pts): ndl_open_old() and stream_open_old() below. Since 1.1.1
@@ -52,7 +56,8 @@
 #include "webos-foreign-client-protocol.h"
 
 enum { CN_OPEN = 1, CN_VIDEO = 2, CN_AUDIO = 3, CN_CLOSE = 4, CN_GEOM = 5, CN_SRC = 6, CN_WINID = 7, CN_VSIZE = 8, CN_NOHW = 9,
-       CN_AUDIOCFG = 10, CN_VOLUME = 11, CN_HDR = 12 };
+       CN_AUDIOCFG = 10, CN_VOLUME = 11, CN_HDR = 12,
+       CN_LIVE = 15, CN_LOST = 16, CN_KEY = 17 };
 struct cn_hdr { uint32_t type, len; };
 struct cn_open { uint64_t token[2]; int32_t codec, width, height, audio_rate, audio_channels; };
 // Compressed audio (patch 0073), only offered when $CN_MEDIA_ES_AUDIO is set (es_setup):
@@ -186,6 +191,29 @@ static void load_cb(int type, long long num, const char *str) { L("ndl callback 
 // NDL always loads Starfish's game-streaming player ("DIRECTMEDIA-ES-PLAYER", lowDelayMode and isGameMode true).
 // cnrun exports both functions under their mangled names (-rdynamic in build.sh), so the dynamic linker binds NDL's
 // calls to cn_smp_load / cn_smp_feed below, which replace the load message and fix up the feeds.
+// ---- live video (patch 0108, issue #57) ----
+// WebRTC streams (cloud games, calls) arrive frame by frame, to be shown at once. They play on NDL's own game-streaming
+// player, not on BUFFERSTREAM, which buffers for smooth films: no B-frames here, so its bursts (see smp_buffer) don't
+// happen. Video only: the sound comes from the browser, in step with the picture by WebRTC's own timing.
+// The TV has one decoder. LIVE asks for it: a video that got a frame in the last 2 s keeps it (the live stream is then
+// decoded in software), a paused or finished one gives it up. A page's ordinary video that starts later takes it (LOST).
+static struct { uint64_t token[2]; int set, busy; } live_cfg;  // the last LIVE, granted (set) or refused (busy)
+static int live;            // the current stream is live video
+static long long live_t0, live_pts;  // the first frame's time, the last frame's place on LG's timeline (ms)
+static long long vfeed_ms;  // when the current stream got its last video frame
+static long long mono_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000LL + t.tv_nsec / 1000000; }
+static void tell(int fd, uint32_t type) {
+  struct cn_hdr h = { type, 0 };
+  if (send(fd, &h, sizeof h, MSG_NOSIGNAL | MSG_DONTWAIT) != sizeof h) L("message %u to renderer failed", type);
+}
+static void live_message(int fd, const unsigned char *p, uint32_t len) {
+  if (len < sizeof live_cfg.token) return;
+  live_cfg.busy = !ndl_ok || ndl_mode != 2 || (loaded && memcmp(cur_token, p, sizeof cur_token) && mono_ms() - vfeed_ms < 2000);
+  live_cfg.set = !live_cfg.busy;
+  memcpy(live_cfg.token, p, sizeof live_cfg.token);
+  L("live video: %s", live_cfg.set ? "gets the decoder" : "decoder busy, software");
+  if (live_cfg.busy) tell(fd, CN_LOST);
+}
 typedef _Bool (*smp_load_fn)(void *, const char *, void (*)(int, long long, const char *));
 __attribute__((visibility("default"))) _Bool cn_smp_load(void *self, const char *payload,
                                                            void (*cb)(int, long long, const char *))
@@ -445,7 +473,7 @@ _Bool cn_smp_load(void *self, const char *payload, void (*cb)(int, long long, co
     feed_ok = h && dlsym(h, "_ZN17StarfishMediaAPIs4FeedB5cxx11EPKc");
     if (!feed_ok) L("smp: libplayerAPIs has no C++11 Feed, NDL's own player stays");
   }
-  if (smp_buffer && feed_ok && (c = smp_buffer_payload(msg))) {
+  if (smp_buffer && !live && feed_ok && (c = smp_buffer_payload(msg))) {
     L("smp load from NDL: %s", msg);
     msg = c; smp_pts_scale = 1000000;  // ms -> ns
   }
@@ -975,8 +1003,14 @@ static void stream_open_old(int fd, const struct cn_open *o) {
   src_w = o->width; src_h = o->height;
 }
 static void stream_open(int fd, const struct cn_open *o) {
+  if (live_cfg.busy && !memcmp(live_cfg.token, o->token, sizeof o->token)) return;  // patch 0108: refused
+  if (live && cur_owner >= 0 && cur_owner != fd) tell(cur_owner, CN_LOST);  // patch 0108: another video takes the decoder
   stream_close("reopen");
   if (!ndl_ok) return;
+  live = live_cfg.set && !memcmp(live_cfg.token, o->token, sizeof o->token);
+  live_cfg.set = 0;
+  live_t0 = live_pts = 0;
+  vfeed_ms = mono_ms();
   // compressed audio: the AUDIOCFG the renderer sent just before this OPEN (sf_load_message / cn_smp_load put it in
   // the load message)
   if (es_cfg.codec && o->audio_rate && !memcmp(es_cfg.token, o->token, sizeof o->token)) es_cur = es_cfg;
@@ -1022,21 +1056,22 @@ static void stream_open(int fd, const struct cn_open *o) {
     return;
   }
   const char *wid = chrome_window_id;
-  if (!wid[0]) { if (!wayland_up()) return; wid = window_id; }
+  if (!wid[0]) { if (!wayland_up()) { if (live) tell(fd, CN_LOST); return; } wid = window_id; }
   CRUMB("NDL_DirectMediaSetWindowId");
   int r = ndl_setwin(wid);
   CRUMB("NDL_DirectMediaInit");
   int r2 = ndl_init(app_id);
   CRUMB(NULL);
-  if (r2) { L("init = %d (%s)", r2, ndl_err()); return; }
+  if (r2) { L("init = %d (%s)", r2, ndl_err()); if (live) tell(fd, CN_LOST); return; }
   inited = 1;
   NDL_DATA_INFO info; memset(&info, 0, sizeof info);
   info.video.type = o->codec; info.video.width = o->width; info.video.height = o->height;
   static const int rates[][2] = { {48000, 1}, {44100, 2}, {32000, 3}, {24000, 4}, {16000, 5}, {12000, 6}, {8000, 7}, {22050, 8} };
   cur_rate = o->audio_rate ? o->audio_rate : 48000;
-  info.audio.pcm.type = 1; info.audio.pcm.format = "S16LE"; info.audio.pcm.layout = "interleaved";
+  if (!live) { info.audio.pcm.type = 1; info.audio.pcm.format = "S16LE"; info.audio.pcm.layout = "interleaved";
   info.audio.pcm.channelMode = "stereo"; info.audio.pcm.sampleRate = 1;
   for (unsigned i = 0; i < sizeof rates / sizeof rates[0]; i++) if (rates[i][0] == cur_rate) info.audio.pcm.sampleRate = rates[i][1];
+  }  // live video: no audio stream (type 0)
   CRUMB("NDL_DirectMediaLoad");
   int r3 = ndl_load(&info, load_cb);
   CRUMB(NULL);
@@ -1047,10 +1082,11 @@ static void stream_open(int fd, const struct cn_open *o) {
   }
   L("open codec=%d %dx%d audio=%d: setwindow=%d init=%d load=%d (%s)", o->codec, o->width, o->height,
     o->audio_rate, r, r2, r3, r3 ? ndl_err() : "");
-  if (r3) { stream_close("load failed"); return; }
+  if (r3) { if (live) tell(fd, CN_LOST); stream_close("load failed"); return; }
   vframes = 0;
   loaded = 1; cur_owner = fd; memcpy(cur_token, o->token, sizeof cur_token);
   if (!o->audio_rate || o_es_silent) cur_rate = 0;  // video only: we feed silence
+  if (live) tell(fd, CN_LIVE);
   src_w = o->width; src_h = o->height;
   if (chrome_window_id[0] && winid_fd >= 0) {
     uint32_t m[4] = { CN_VSIZE, 8, (uint32_t)o->width, (uint32_t)o->height };
@@ -1072,6 +1108,7 @@ static void on_msg(int fd, uint32_t type, unsigned char *p, uint32_t len) {
     break;
   case CN_VIDEO: case CN_AUDIO: {
     if (!loaded || fd != cur_owner || len < 8) break;
+    if (type == CN_VIDEO) vfeed_ms = mono_ms();
     long long pts; memcpy(&pts, p, 8);
     if (type == CN_AUDIO && o_es_silent) break;  // compressed audio this stream's player can't take
     if (sf_api) { sf_send(type == CN_VIDEO, p + 8, len - 8, pts); break; }
@@ -1080,10 +1117,15 @@ static void on_msg(int fd, uint32_t type, unsigned char *p, uint32_t len) {
         old_play(fd, 0, silence, sizeof silence, pts);
       break;
     }
+    if (live && type == CN_VIDEO) {  // shown on arrival: time counts from the first frame, always forward
+      if (!live_t0) live_t0 = vfeed_ms;
+      live_pts = pts = vfeed_ms - live_t0 > live_pts ? vfeed_ms - live_t0 : live_pts + (vframes > 0);
+    }
     int r = type == CN_VIDEO ? ndl_vplay(p + 8, len - 8, pts) : ndl_aplay(p + 8, len - 8, pts);
     if (r && (type == CN_VIDEO ? vfails++ : afails++) < 10) L("%s play = %d (%s)", type == CN_VIDEO ? "video" : "audio", r, ndl_err());
-    if (type == CN_VIDEO && !cur_rate) ndl_aplay(silence, sizeof silence, pts);
-    if (type == CN_VIDEO && (++vframes == 1 || vframes % 1500 == 0)) {
+    if (r && live) tell(fd, CN_KEY);
+    if (type == CN_VIDEO && !live && !cur_rate) ndl_aplay(silence, sizeof silence, pts);
+    if (type == CN_VIDEO && (++vframes == 1 || vframes % 1500 == 0 || (live && vframes % 300 == 0))) {
       int bl = -1; if (ndl_vbuflen) ndl_vbuflen(&bl);
       L("video frame %ld pts %lld size %u, render buffer %d", vframes, pts, len - 8, bl);
     }
@@ -1096,7 +1138,10 @@ static void on_msg(int fd, uint32_t type, unsigned char *p, uint32_t len) {
     }
     break;
   case CN_CLOSE:
-    if (len >= 16 && !memcmp(p, cur_token, 16)) stream_close("close");
+    if (len >= 16 && fd == cur_owner && !memcmp(p, cur_token, 16)) stream_close("close");
+    break;
+  case CN_LIVE:
+    live_message(fd, p, len);
     break;
   case CN_AUDIOCFG:
     es_audiocfg(p, len);
@@ -1814,6 +1859,7 @@ int main(int argc, char **argv) {
   // troubleshooting options: /tmp/<appid>/media.opts, words: nohw (no hardware video), gpu=on|off (run.sh),
   // gpuprobe / nogpuprobe (GPU report), noss (no screen saver guard), smp=game (NDL's game-streaming player), smp=ndl
   // (webOS 4: NDL API 1 instead of the direct player), smp=direct (webOS 5+: the direct player), webgpu=on, omnibox=lite (run.sh),
+  // live=off (live video, WebRTC, in software as before 0108),
   // esaudio=off (PCM audio, as before 1.1.8) or esaudio=aac (compressed audio for AAC only, Opus as PCM);
   // webOS 4: esaudio=on (AAC to LG's decoder through the direct player, Opus as PCM; off by default until tested)
   char opts[256] = {0}, optp[700]; snprintf(optp, sizeof optp, "%s/media.opts", tdir);
@@ -1838,7 +1884,7 @@ int main(int argc, char **argv) {
     if (bind(ls, (struct sockaddr *)&a, sizeof a) || listen(ls, 8)) { L("socket %s: %s", sock, strerror(errno)); close(ls); ls = -1; }
     else setenv("CN_MEDIA_SOCK", sock, 1);
   }
-  if (ls < 0) { unsetenv("CN_MEDIA_SOCK"); ndl_mode = 0; }
+  if (ls < 0) { unsetenv("CN_MEDIA_LIVE"); unsetenv("CN_MEDIA_SOCK"); ndl_mode = 0; }
   else {
     // the direct player: by default on webOS 4 (NDL API 1), with ACB; media.opts "smp=ndl" keeps NDL there.
     // On webOS 5+ only with media.opts "smp=direct" (tests), with the exported window.
@@ -1858,6 +1904,9 @@ int main(int argc, char **argv) {
     else es_setup_direct(opts);
     int buffered = sf_mode != SF_OFF || (ndl_mode == 2 && smp_buffer && smp_has_feed());
     if (buffered) setenv("CN_MEDIA_BUFFERED", "1", 1);
+    // patch 0108: live video needs NDL API 2's own player (webOS 5+)
+    if (ndl_mode == 2 && sf_mode == SF_OFF && !strstr(opts, "live=off")) setenv("CN_MEDIA_LIVE", "1", 1);
+    else unsetenv("CN_MEDIA_LIVE");
     L("buffered player: %s", buffered ? "yes, audio lead 500 ms" : "no (NDL's game player)");
   }
   // Chromium reads this before it starts: new, old (webOS 4, NDL API 1) or none (no hardware video)

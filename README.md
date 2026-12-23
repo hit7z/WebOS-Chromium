@@ -104,6 +104,7 @@ Close and reopen the browser to apply them. A TV restart clears them.
 | `esaudio=off` | webOS 5 and newer: a video's AAC or Opus sound is decoded by the browser and sent to the TV as PCM, as in 1.1.7 and older, instead of going to the TV's own decoder. `esaudio=aac` does this for Opus only. |
 | `esaudio=on` | webOS 4 (test): a video's AAC sound goes to the TV's own decoder instead of being decoded by the browser. Opus sound (most YouTube videos) stays as before. |
 | `dolby=off` | webOS 5 and newer: sites aren't offered Dolby Digital (AC-3, E-AC-3) sound, as in 1.1.26 and older. |
+| `live=off` | webOS 5 and newer: live streams (cloud gaming, video calls) are decoded in software, as in 1.1.38 and older. |
 | `hdr=off` | No HDR: pages see an SDR screen and the TV isn't told about HDR video, as in 1.1.26 and older. `hdr=on` turns HDR on without asking the TV whether it supports it. |
 | `omnibox=lite` | A lighter address bar for the remote: 5 suggestions, fewer suggestion sources, and suggestions only after a short pause in typing. On an LG C1 it reacts in about 90 ms instead of 160 ms. |
 
@@ -165,6 +166,12 @@ Reported working by testers:
 
 How fast it is depends a lot on the model. If you try it on another TV, please report it with the TV compatibility
 issue template, whether it works or not.
+
+## New in 1.1.39
+
+- Live streams (Xbox Cloud Gaming, video calls) use the TV's own video decoder on webOS 5 and newer. Before, they were
+  decoded in software on one processor core, which dropped frames (#57). It works for H.264 and VP9. Small pictures, a
+  second stream at the same time, and pages that read the picture still use software.
 
 ## New in 1.1.38
 

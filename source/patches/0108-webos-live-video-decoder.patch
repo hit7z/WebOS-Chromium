@@ -1,0 +1,672 @@
+# why: Live video (WebRTC: Xbox Cloud Gaming, calls) was decoded in software, on one CPU core: media streams don't go
+# through media::Renderer, where patch 0023 hands ordinary video to the TV's decoder (issue #57). CnTvVideoDecoder is
+# a WebRTC decoder that sends the encoded H.264 or VP9 frames to the launcher as they become due. The launcher feeds
+# LG's low-latency player (the one game streaming apps use), the picture is on the TV's video plane, and the page gets
+# VideoHole frames. The TV has one decoder: small pictures, a second stream, turned pictures and streams whose pixels
+# the page reads (canvas, recording, sending on) are decoded in software as before, chosen at key frames. The page isn't
+# drawn again for frames whose hole is on the screen already. media.opts "live=off" turns it off.
+# Same design as WebRtcPassThroughVideoDecoder in LG's web engine (webosose/chromium94, Apache-2.0).
+diff --git a/src/third_party/blink/renderer/modules/breakout_box/media_stream_video_track_underlying_source.cc b/src/third_party/blink/renderer/modules/breakout_box/media_stream_video_track_underlying_source.cc
+index 9fbab79..a6a7224 100644
+--- a/src/third_party/blink/renderer/modules/breakout_box/media_stream_video_track_underlying_source.cc
++++ b/src/third_party/blink/renderer/modules/breakout_box/media_stream_video_track_underlying_source.cc
+@@ -14,6 +14,7 @@
+ #include "third_party/blink/renderer/modules/breakout_box/metrics.h"
+ #include "third_party/blink/renderer/modules/mediastream/media_stream_track.h"
+ #include "third_party/blink/renderer/modules/mediastream/media_stream_video_track.h"
++#include "third_party/blink/renderer/platform/peerconnection/cn_tv_video_decoder.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/post_cross_thread_task.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/thread.h"
+ #include "third_party/blink/renderer/platform/wtf/cross_thread_functional.h"
+@@ -91,6 +92,9 @@ void MediaStreamVideoTrackUnderlyingSource::OnSourceTransferStarted(
+ void MediaStreamVideoTrackUnderlyingSource::OnFrameFromTrack(
+     scoped_refptr<media::VideoFrame> media_frame,
+     base::TimeTicks estimated_capture_time) {
++  if (CnTvVideoNeedPixels(media_frame.get())) {
++    return;  // chromium-native (patch 0108): software frames follow
++  }
+   // The scaled video frames are currently ignored.
+   QueueFrame(std::move(media_frame));
+ }
+diff --git a/src/third_party/blink/renderer/modules/imagecapture/image_capture_frame_grabber.cc b/src/third_party/blink/renderer/modules/imagecapture/image_capture_frame_grabber.cc
+index 4a0eb2d..6fdf40c 100644
+--- a/src/third_party/blink/renderer/modules/imagecapture/image_capture_frame_grabber.cc
++++ b/src/third_party/blink/renderer/modules/imagecapture/image_capture_frame_grabber.cc
+@@ -20,6 +20,7 @@
+ #include "third_party/blink/renderer/platform/heap/cross_thread_handle.h"
+ #include "third_party/blink/renderer/platform/mediastream/media_stream_component.h"
+ #include "third_party/blink/renderer/platform/mediastream/media_stream_source.h"
++#include "third_party/blink/renderer/platform/peerconnection/cn_tv_video_decoder.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/post_cancellable_task.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/post_cross_thread_task.h"
+ #include "third_party/blink/renderer/platform/wtf/cross_thread_copier_base.h"
+@@ -106,6 +107,9 @@ void ImageCaptureFrameGrabber::SingleShotFrameHandler::OnVideoFrameOnIOThread(
+   if (!task_runner_) {
+     return;
+   }
++  if (CnTvVideoNeedPixels(frame.get())) {
++    return;  // chromium-native (patch 0108): a software frame follows
++  }
+ 
+   PostCrossThreadTask(
+       *std::exchange(task_runner_, nullptr), FROM_HERE,
+diff --git a/src/third_party/blink/renderer/modules/mediarecorder/video_track_recorder.cc b/src/third_party/blink/renderer/modules/mediarecorder/video_track_recorder.cc
+index 0cb6f48..c49ee56 100644
+--- a/src/third_party/blink/renderer/modules/mediarecorder/video_track_recorder.cc
++++ b/src/third_party/blink/renderer/modules/mediarecorder/video_track_recorder.cc
+@@ -48,6 +48,7 @@
+ #include "third_party/blink/renderer/platform/heap/persistent.h"
+ #include "third_party/blink/renderer/platform/mediastream/media_stream_component.h"
+ #include "third_party/blink/renderer/platform/mediastream/media_stream_source.h"
++#include "third_party/blink/renderer/platform/peerconnection/cn_tv_video_decoder.h"
+ #include "third_party/blink/renderer/platform/wtf/bind_post_task.h"
+ #include "third_party/blink/renderer/platform/wtf/cross_thread_copier_base.h"
+ #include "third_party/blink/renderer/platform/wtf/cross_thread_copier_media.h"
+@@ -861,6 +862,9 @@ void VideoTrackRecorderImpl::OnVideoFrame(
+   DCHECK_CALLED_ON_VALID_SEQUENCE(main_sequence_checker_);
+   TRACE_EVENT("media", "VideoTrackRecorderImpl::OnVideoFrame");
+   CHECK(video_frame);
++  if (CnTvVideoNeedPixels(video_frame.get())) {
++    return;  // chromium-native (patch 0108): software frames follow
++  }
+ 
+   // Measure how common video transformation changes are, crbug.com/391786486.
+   auto frame_transformation = GetFrameTransformation(video_frame);
+diff --git a/src/third_party/blink/renderer/modules/mediastream/web_media_player_ms.cc b/src/third_party/blink/renderer/modules/mediastream/web_media_player_ms.cc
+index f6756aa..d58c557 100644
+--- a/src/third_party/blink/renderer/modules/mediastream/web_media_player_ms.cc
++++ b/src/third_party/blink/renderer/modules/mediastream/web_media_player_ms.cc
+@@ -58,6 +58,7 @@
+ #include "third_party/blink/renderer/platform/mediastream/media_stream_component.h"
+ #include "third_party/blink/renderer/platform/mediastream/media_stream_descriptor.h"
+ #include "third_party/blink/renderer/platform/mediastream/media_stream_source.h"
++#include "third_party/blink/renderer/platform/peerconnection/cn_tv_video_decoder.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/post_cross_thread_task.h"
+ #include "third_party/blink/renderer/platform/timer.h"
+ #include "third_party/blink/renderer/platform/wtf/cross_thread_copier_media.h"
+@@ -201,7 +202,10 @@ class WebMediaPlayerMS::FrameDeliverer {
+     // latest frame in compositor up to date. However, creating
+     // MappableSharedImage-backed frames is unnecessary, because the frames are
+     // not going to be shown for the time period.
+-    bool skip_creating_mappable_si = render_frame_suspended_;
++    // chromium-native (patch 0108): the TV's decoder has the picture, a hole has
++    // nothing to copy (and no pixel format, which the pool insists on).
++    bool skip_creating_mappable_si =
++        render_frame_suspended_ || frame->metadata().tracking_token;
+ 
+ #if BUILDFLAG(IS_WIN)
+     skip_creating_mappable_si |=
+@@ -1113,6 +1117,7 @@ void WebMediaPlayerMS::Paint(cc::PaintCanvas* canvas,
+   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+ 
+   scoped_refptr<media::VideoFrame> frame = compositor_->GetCurrentFrame();
++  CnTvVideoNeedPixels(frame.get());  // chromium-native (patch 0108)
+ 
+   scoped_refptr<viz::RasterContextProvider> provider;
+   if (frame && frame->HasSharedImage()) {
+@@ -1132,7 +1137,11 @@ void WebMediaPlayerMS::Paint(cc::PaintCanvas* canvas,
+ scoped_refptr<media::VideoFrame> WebMediaPlayerMS::GetCurrentFrameThenUpdate() {
+   DVLOG(3) << __func__;
+   DCHECK_CALLED_ON_VALID_THREAD(thread_checker_);
+-  return compositor_->GetCurrentFrame();
++  scoped_refptr<media::VideoFrame> frame = compositor_->GetCurrentFrame();
++  // chromium-native (patch 0108): canvas, WebGL and WebCodecs
++  // read the picture, which is on the TV's video plane only: go on in software.
++  CnTvVideoNeedPixels(frame.get());
++  return frame;
+ }
+ 
+ std::optional<media::VideoFrame::ID> WebMediaPlayerMS::CurrentFrameId() const {
+diff --git a/src/third_party/blink/renderer/modules/mediastream/web_media_player_ms_compositor.cc b/src/third_party/blink/renderer/modules/mediastream/web_media_player_ms_compositor.cc
+index 08c51d6..53d5c19 100644
+--- a/src/third_party/blink/renderer/modules/mediastream/web_media_player_ms_compositor.cc
++++ b/src/third_party/blink/renderer/modules/mediastream/web_media_player_ms_compositor.cc
+@@ -67,6 +67,11 @@ scoped_refptr<media::VideoFrame> CopyFrame(
+     scoped_refptr<media::VideoFrame> frame,
+     media::PaintCanvasVideoRenderer* video_renderer) {
+   scoped_refptr<media::VideoFrame> new_frame;
++  // chromium-native (patch 0108): nothing to copy, and the TV shows
++  // the picture through the hole.
++  if (frame->metadata().tracking_token) {
++    return frame;
++  }
+   if (frame->HasSharedImage()) {
+     DCHECK(frame->format() == media::PIXEL_FORMAT_ARGB ||
+            frame->format() == media::PIXEL_FORMAT_XRGB ||
+@@ -796,6 +801,7 @@ void WebMediaPlayerMSCompositor::RenderWithoutAlgorithmOnCompositor(
+     scoped_refptr<media::VideoFrame> frame,
+     bool is_copy) {
+   DCHECK(video_frame_compositor_task_runner_->BelongsToCurrentThread());
++  bool same_hole = false;  // chromium-native (patch 0108)
+   {
+     base::AutoLock auto_lock(current_frame_lock_);
+     // Last timestamp in the stream might not have timestamp.
+@@ -817,8 +823,9 @@ void WebMediaPlayerMSCompositor::RenderWithoutAlgorithmOnCompositor(
+             ? submitter_->GetExpectedDisplayTime().value_or(last_deadline_max_)
+             : last_deadline_max_;
+     SetCurrentFrame(std::move(frame), is_copy, expected_display_time);
++    same_hole = current_frame_rendered_;
+   }
+-  if (video_frame_provider_client_)
++  if (video_frame_provider_client_ && !same_hole)
+     video_frame_provider_client_->DidReceiveFrame();
+ }
+ 
+@@ -1007,7 +1014,15 @@ void WebMediaPlayerMSCompositor::SetCurrentFrame(
+       ++dropped_frame_count_;
+     }
+   }
+-  current_frame_rendered_ = false;
++  // chromium-native (patch 0108): live video on the TV's decoder sends
++  // the same hole for every frame. It is on the screen already, so the page
++  // isn't drawn again for it.
++  current_frame_rendered_ =
++      current_frame_ && current_frame_rendered_ &&
++      frame->metadata().tracking_token &&
++      frame->metadata().tracking_token ==
++          current_frame_->metadata().tracking_token &&
++      frame->natural_size() == current_frame_->natural_size();
+ 
+   // Compare current frame with |frame|. Initialize values as if there is no
+   // current frame.
+diff --git a/src/third_party/blink/renderer/platform/BUILD.gn b/src/third_party/blink/renderer/platform/BUILD.gn
+index d11c6e0..d0ad6fa 100644
+--- a/src/third_party/blink/renderer/platform/BUILD.gn
++++ b/src/third_party/blink/renderer/platform/BUILD.gn
+@@ -1437,6 +1437,8 @@ component("platform") {
+     "peerconnection/rtc_session_description_request.h",
+     "peerconnection/rtc_stats.cc",
+     "peerconnection/rtc_stats.h",
++    "peerconnection/cn_tv_video_decoder.cc",  # chromium-native (patch 0108)
++    "peerconnection/cn_tv_video_decoder.h",
+     "peerconnection/rtc_video_decoder_adapter.cc",
+     "peerconnection/rtc_video_decoder_adapter.h",
+     "peerconnection/rtc_video_decoder_factory.cc",
+diff --git a/src/third_party/blink/renderer/platform/peerconnection/cn_tv_video_decoder.cc b/src/third_party/blink/renderer/platform/peerconnection/cn_tv_video_decoder.cc
+new file mode 100644
+index 0000000..f27fafa
+--- /dev/null
++++ b/src/third_party/blink/renderer/platform/peerconnection/cn_tv_video_decoder.cc
+@@ -0,0 +1,310 @@
++// Copyright 2026 The WebOS Chromium authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#include "third_party/blink/renderer/platform/peerconnection/cn_tv_video_decoder.h"
++
++#include <stdlib.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <sys/un.h>
++
++#include <map>
++#include <optional>
++#include <string>
++#include <utility>
++
++#include "base/compiler_specific.h"
++#include "base/logging.h"
++#include "base/no_destructor.h"
++#include "base/posix/eintr_wrapper.h"
++#include "base/strings/string_util.h"
++#include "base/synchronization/lock.h"
++#include "third_party/blink/renderer/platform/webrtc/webrtc_video_frame_adapter.h"
++#include "third_party/webrtc/api/video/encoded_image.h"
++#include "third_party/webrtc/api/video/video_codec_type.h"
++#include "third_party/webrtc/api/video/video_frame.h"
++#include "third_party/webrtc/api/video_codecs/video_codec.h"
++#include "third_party/webrtc/modules/video_coding/include/video_error_codes.h"
++#include "third_party/webrtc/rtc_base/ref_counted_object.h"
++
++namespace blink {
++
++namespace {
++
++// Messages to and from package/launcher/cnrun.c. Header: type and payload length (uint32 each, host byte order).
++enum : uint32_t { kOpen = 1, kVideo = 2, kClose = 4, kLive = 15, kLost = 16, kKey = 17 };
++struct Open {
++  uint64_t token[2];
++  int32_t codec, width, height, audio_rate, audio_channels, start_ms;
++};
++struct Token {
++  uint64_t token[2];
++};
++
++// Smaller pictures (the other people in a video call) stay in software: cheap to decode, and the TV has one decoder.
++constexpr int kMinPixels = 480 * 270;
++// The TV's decoder went to another video: how long to wait before asking for it again.
++constexpr base::TimeDelta kLostPause = base::Seconds(5);
++// Requests for a key frame while the stream keeps running.
++constexpr base::TimeDelta kKeyPause = base::Milliseconds(500);
++constexpr int kMaxFailures = 3;
++
++// The launcher's codec numbers.
++int TvCodec(const webrtc::SdpVideoFormat& format) {
++  switch (webrtc::PayloadStringToCodecType(format.name)) {
++    case webrtc::kVideoCodecH264:
++      return 1;
++    case webrtc::kVideoCodecVP9: {
++      // Profile 0 only: 10-bit and 4:4:4 stay in software.
++      const auto profile = format.parameters.find("profile-id");
++      return profile == format.parameters.end() || profile->second == "0" ? 3 : 0;
++    }
++    default:
++      return 0;
++  }
++}
++
++base::Lock& DecodersLock() {
++  static base::NoDestructor<base::Lock> lock;
++  return *lock;
++}
++std::map<base::UnguessableToken, CnTvVideoDecoder*>& Decoders() {
++  static base::NoDestructor<std::map<base::UnguessableToken, CnTvVideoDecoder*>> decoders;
++  return *decoders;
++}
++
++Token ToToken(const base::UnguessableToken& t) {
++  return {{t.GetHighForSerialization(), t.GetLowForSerialization()}};
++}
++
++}  // namespace
++
++// static
++bool CnTvVideoDecoder::Supports(const webrtc::SdpVideoFormat& format) {
++  const char* live = getenv("CN_MEDIA_LIVE");
++  const char* socket = getenv("CN_MEDIA_SOCK");
++  return live && !strcmp(live, "1") && socket && *socket && TvCodec(format) != 0;
++}
++
++CnTvVideoDecoder::CnTvVideoDecoder(const webrtc::SdpVideoFormat& format,
++                                   std::unique_ptr<webrtc::VideoDecoder> software)
++    : codec_(TvCodec(format)), software_(std::move(software)), token_(base::UnguessableToken::Create()) {
++  base::AutoLock lock(DecodersLock());
++  Decoders()[token_] = this;
++}
++
++CnTvVideoDecoder::~CnTvVideoDecoder() {
++  {
++    base::AutoLock lock(DecodersLock());
++    Decoders().erase(token_);
++  }
++  CloseTv();
++}
++
++bool CnTvVideoDecoder::Configure(const Settings& settings) {
++  CloseTv();
++  settings_ = settings;
++  mode_ = Mode::kNone;
++  software_ready_ = false;
++  failures_ = 0;
++  return true;
++}
++
++int32_t CnTvVideoDecoder::RegisterDecodeCompleteCallback(webrtc::DecodedImageCallback* callback) {
++  callback_ = callback;
++  return software_ready_ ? software_->RegisterDecodeCompleteCallback(callback) : WEBRTC_VIDEO_CODEC_OK;
++}
++
++int32_t CnTvVideoDecoder::Release() {
++  CloseTv();
++  mode_ = Mode::kNone;
++  if (!software_ready_) return WEBRTC_VIDEO_CODEC_OK;
++  software_ready_ = false;
++  return software_->Release();
++}
++
++webrtc::VideoDecoder::DecoderInfo CnTvVideoDecoder::GetDecoderInfo() const {
++  if (mode_ == Mode::kSoftware) return software_->GetDecoderInfo();
++  DecoderInfo info;
++  info.implementation_name = "LG TV hardware decoder";
++  info.is_hardware_accelerated = true;
++  return info;
++}
++
++int32_t CnTvVideoDecoder::Decode(const webrtc::EncodedImage& image, bool missing_frames, int64_t render_time_ms) {
++  if (!callback_) return WEBRTC_VIDEO_CODEC_UNINITIALIZED;
++  if (!image.data() || !image.size()) return WEBRTC_VIDEO_CODEC_ERR_PARAMETER;
++  ReadLauncher();
++  if (image.IsKey()) {
++    Choose(image);
++  } else if (mode_ == Mode::kTv && !fd_.is_valid()) {
++    mode_ = Mode::kNone;  // lost: a key frame starts software
++  }
++  if (mode_ == Mode::kNone) return WEBRTC_VIDEO_CODEC_ERROR;  // WebRTC asks the sender for a key frame
++  if (mode_ == Mode::kSoftware) {
++    const int32_t result = software_->Decode(image, missing_frames, render_time_ms);
++    // LG's player has loaded: it can take over at the next key frame.
++    return ready_ && result == WEBRTC_VIDEO_CODEC_OK ? KeyFrameNeeded(result) : result;
++  }
++
++  // Frames are shown as they arrive (WebRTC hands them over when they are due), so they carry no time.
++  const int64_t pts = 0;
++  if (!SendMessage(kVideo, base::byte_span_from_ref(pts), UNSAFE_BUFFERS(base::span(image.data(), image.size())))) {
++    PLOG(WARNING) << "cn-live: launcher socket";
++    ++failures_;
++    CloseTv();
++    mode_ = Mode::kNone;
++    return WEBRTC_VIDEO_CODEC_ERROR;
++  }
++
++  scoped_refptr<media::VideoFrame> hole = media::VideoFrame::CreateVideoHoleFrame(token_, size_, base::TimeDelta());
++  webrtc::VideoFrame frame =
++      webrtc::VideoFrame::Builder()
++          .set_video_frame_buffer(webrtc::scoped_refptr<WebRtcVideoFrameAdapter>(
++              new webrtc::RefCountedObject<WebRtcVideoFrameAdapter>(std::move(hole))))
++          .set_rtp_timestamp(image.RtpTimestamp())
++          .set_timestamp_us(0)
++          .set_rotation(webrtc::kVideoRotation_0)
++          .build();
++  callback_->Decoded(frame, std::nullopt, std::nullopt);
++  // Something reads the picture, or LG's player refused a frame: the next key frame decides again.
++  return need_pixels_ || key_wanted_ ? KeyFrameNeeded(WEBRTC_VIDEO_CODEC_OK) : WEBRTC_VIDEO_CODEC_OK;
++}
++
++int32_t CnTvVideoDecoder::KeyFrameNeeded(int32_t otherwise) {
++  const base::TimeTicks now = base::TimeTicks::Now();
++  if (!key_asked_.is_null() && now - key_asked_ < kKeyPause) return otherwise;
++  key_asked_ = now;
++  return WEBRTC_VIDEO_CODEC_OK_REQUEST_KEYFRAME;
++}
++
++bool CnTvVideoDecoder::TvCanTake(const webrtc::EncodedImage& image) const {
++  if (need_pixels_ || failures_ >= kMaxFailures) return false;
++  if (!lost_at_.is_null() && base::TimeTicks::Now() - lost_at_ < kLostPause) return false;
++  // VP9 with several spatial layers in one frame, and turned pictures (phones), aren't for the TV's decoder and plane.
++  if (image.SpatialIndex().value_or(0) > 0 || image.rotation_ != webrtc::kVideoRotation_0) return false;
++  const int pixels = static_cast<int>(image._encodedWidth) * static_cast<int>(image._encodedHeight);
++  // A stream that is there already keeps the decoder when its picture gets smaller for a while (slow network).
++  return pixels >= (mode_ == Mode::kTv ? 1 : kMinPixels);
++}
++
++// At a key frame: the TV's decoder or software. LG's player takes a moment to load, so software decodes until it is
++// ready: at the start of a stream, and when the picture's size changes.
++void CnTvVideoDecoder::Choose(const webrtc::EncodedImage& image) {
++  key_wanted_ = false;
++  if (TvCanTake(image)) {
++    const gfx::Size size(image._encodedWidth, image._encodedHeight);
++    if (fd_.is_valid() && size == size_) {
++      if (ready_) {
++        if (mode_ != Mode::kTv) LOG(WARNING) << "cn-live: on the TV's decoder";
++        mode_ = Mode::kTv;
++        if (software_ready_) {
++          software_->Release();
++          software_ready_ = false;
++        }
++        return;
++      }
++    } else {
++      CloseTv();
++      OpenTv(size);
++    }
++  } else {
++    CloseTv();
++  }
++  mode_ = UseSoftware() ? Mode::kSoftware : Mode::kNone;
++}
++
++bool CnTvVideoDecoder::UseSoftware() {
++  if (software_ready_) return true;
++  if (!software_->Configure(settings_)) return false;
++  software_->RegisterDecodeCompleteCallback(callback_);
++  software_ready_ = true;
++  LOG(WARNING) << "cn-live: software decoding" << (need_pixels_ ? " (the page reads the picture)" : "");
++  return true;
++}
++
++// Asks the launcher for the TV's decoder. The answer comes later: kLive when LG's player has loaded, or kLost.
++void CnTvVideoDecoder::OpenTv(const gfx::Size& size) {
++  const char* path = getenv("CN_MEDIA_SOCK");
++  base::ScopedFD fd(socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
++  if (!path || !fd.is_valid()) return;
++  sockaddr_un a{};
++  a.sun_family = AF_UNIX;
++  base::strlcpy(a.sun_path, path);
++  if (HANDLE_EINTR(connect(fd.get(), reinterpret_cast<sockaddr*>(&a), sizeof(a))) != 0) {
++    PLOG(WARNING) << "cn-live: connect";
++    ++failures_;
++    return;
++  }
++  // A launcher that doesn't read for half a second counts as gone.
++  const int buffer = 2 << 20;
++  setsockopt(fd.get(), SOL_SOCKET, SO_SNDBUF, &buffer, sizeof(buffer));
++  const timeval timeout{0, 500000};
++  setsockopt(fd.get(), SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
++  fd_ = std::move(fd);
++  ready_ = false;
++  size_ = size;
++  const Token token = ToToken(token_);
++  const Open open{{token.token[0], token.token[1]}, codec_, size.width(), size.height(), 0, 0, 0};
++  if (!SendMessage(kLive, base::byte_span_from_ref(token), {}) ||
++      !SendMessage(kOpen, base::byte_span_from_ref(open), {})) {
++    ++failures_;
++    fd_.reset();
++    return;
++  }
++  LOG(WARNING) << "cn-live: asked for the TV's decoder, codec " << codec_ << " " << size.ToString();
++}
++
++void CnTvVideoDecoder::CloseTv() {
++  if (fd_.is_valid()) {
++    const Token token = ToToken(token_);
++    SendMessage(kClose, base::byte_span_from_ref(token), {});
++    fd_.reset();
++  }
++  ready_ = false;
++}
++
++void CnTvVideoDecoder::ReadLauncher() {
++  uint32_t header[2];
++  while (fd_.is_valid() && HANDLE_EINTR(recv(fd_.get(), header, sizeof(header), MSG_DONTWAIT)) ==
++                               static_cast<ssize_t>(sizeof(header))) {
++    if (header[0] == kLive) {
++      ready_ = true;
++    } else if (header[0] == kKey) {
++      key_wanted_ = true;
++    } else if (header[0] == kLost) {
++      LOG(WARNING) << "cn-live: another video has the TV's decoder";
++      lost_at_ = base::TimeTicks::Now();
++      ready_ = false;
++      fd_.reset();
++    }
++  }
++}
++
++bool CnTvVideoDecoder::SendBytes(base::span<const uint8_t> bytes) {
++  while (!bytes.empty()) {
++    const ssize_t n = HANDLE_EINTR(send(fd_.get(), bytes.data(), bytes.size(), MSG_NOSIGNAL));
++    if (n <= 0) return false;
++    bytes = bytes.subspan(static_cast<size_t>(n));
++  }
++  return true;
++}
++
++bool CnTvVideoDecoder::SendMessage(uint32_t type, base::span<const uint8_t> head, base::span<const uint8_t> body) {
++  if (!fd_.is_valid()) return false;
++  const uint32_t header[2] = {type, static_cast<uint32_t>(head.size() + body.size())};
++  return SendBytes(base::as_byte_span(header)) && SendBytes(head) && SendBytes(body);
++}
++
++bool CnTvVideoNeedPixels(const media::VideoFrame* frame) {
++  if (!frame || !frame->metadata().tracking_token) return false;
++  base::AutoLock lock(DecodersLock());
++  const auto it = Decoders().find(*frame->metadata().tracking_token);
++  if (it == Decoders().end()) return false;
++  it->second->set_need_pixels();
++  return true;
++}
++
++}  // namespace blink
+diff --git a/src/third_party/blink/renderer/platform/peerconnection/cn_tv_video_decoder.h b/src/third_party/blink/renderer/platform/peerconnection/cn_tv_video_decoder.h
+new file mode 100644
+index 0000000..cb0bc2c
+--- /dev/null
++++ b/src/third_party/blink/renderer/platform/peerconnection/cn_tv_video_decoder.h
+@@ -0,0 +1,87 @@
++// Copyright 2026 The WebOS Chromium authors
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE file.
++
++#ifndef THIRD_PARTY_BLINK_RENDERER_PLATFORM_PEERCONNECTION_CN_TV_VIDEO_DECODER_H_
++#define THIRD_PARTY_BLINK_RENDERER_PLATFORM_PEERCONNECTION_CN_TV_VIDEO_DECODER_H_
++
++#include <atomic>
++#include <cstdint>
++#include <memory>
++
++#include "base/containers/span.h"
++#include "base/files/scoped_file.h"
++#include "base/memory/raw_ptr.h"
++#include "base/time/time.h"
++#include "base/unguessable_token.h"
++#include "media/base/video_frame.h"
++#include "third_party/blink/renderer/platform/platform_export.h"
++#include "third_party/webrtc/api/video_codecs/sdp_video_format.h"
++#include "third_party/webrtc/api/video_codecs/video_decoder.h"
++#include "ui/gfx/geometry/size.h"
++
++namespace blink {
++
++// chromium-native (patch 0108): live video (WebRTC: cloud games, calls) on the TV's own decoder.
++//
++// Encoded frames go to the launcher over $CN_MEDIA_SOCK, which feeds LG's low-latency player. The picture appears on
++// the TV's video plane, so the page gets VideoHole frames, as for ordinary video (patches 0023 and 0024). There is one
++// such decoder in the TV: everything it can't take is decoded by `software` as before. The choice is made at key frames.
++// Same design as LG's own web engine (webosose/chromium94, WebRtcPassThroughVideoDecoder, Apache-2.0).
++class PLATFORM_EXPORT CnTvVideoDecoder : public webrtc::VideoDecoder {
++ public:
++  // True when the launcher takes live video of this codec.
++  static bool Supports(const webrtc::SdpVideoFormat& format);
++
++  // `software` decodes the same format.
++  CnTvVideoDecoder(const webrtc::SdpVideoFormat& format, std::unique_ptr<webrtc::VideoDecoder> software);
++  CnTvVideoDecoder(const CnTvVideoDecoder&) = delete;
++  CnTvVideoDecoder& operator=(const CnTvVideoDecoder&) = delete;
++  ~CnTvVideoDecoder() override;
++
++  // webrtc::VideoDecoder
++  bool Configure(const Settings& settings) override;
++  int32_t Decode(const webrtc::EncodedImage& image, bool missing_frames, int64_t render_time_ms) override;
++  int32_t RegisterDecodeCompleteCallback(webrtc::DecodedImageCallback* callback) override;
++  int32_t Release() override;
++  DecoderInfo GetDecoderInfo() const override;
++
++  void set_need_pixels() { need_pixels_ = true; }
++
++ private:
++  enum class Mode { kNone, kTv, kSoftware };
++
++  void Choose(const webrtc::EncodedImage& image);
++  bool TvCanTake(const webrtc::EncodedImage& image) const;
++  void OpenTv(const gfx::Size& size);
++  void CloseTv();
++  bool UseSoftware();
++  void ReadLauncher();
++  bool SendBytes(base::span<const uint8_t> bytes);
++  bool SendMessage(uint32_t type, base::span<const uint8_t> head, base::span<const uint8_t> body);
++  int32_t KeyFrameNeeded(int32_t otherwise);
++
++  const int codec_;
++  const std::unique_ptr<webrtc::VideoDecoder> software_;
++  const base::UnguessableToken token_;
++  Settings settings_;
++  raw_ptr<webrtc::DecodedImageCallback> callback_ = nullptr;
++  Mode mode_ = Mode::kNone;
++  bool software_ready_ = false;
++  base::ScopedFD fd_;
++  gfx::Size size_;
++  base::TimeTicks lost_at_, key_asked_;
++  int failures_ = 0;
++  bool ready_ = false;       // LG's player has loaded and takes frames
++  bool key_wanted_ = false;  // it refused a frame
++  // Set from any thread when something reads the picture (canvas, recording, sending it on): the TV's video plane can't
++  // be read, so the stream goes on in software from the next key frame.
++  std::atomic<bool> need_pixels_{false};
++};
++
++// True for a frame whose picture is only on the TV's video plane. Tells its decoder that the pixels are needed.
++PLATFORM_EXPORT bool CnTvVideoNeedPixels(const media::VideoFrame* frame);
++
++}  // namespace blink
++
++#endif  // THIRD_PARTY_BLINK_RENDERER_PLATFORM_PEERCONNECTION_CN_TV_VIDEO_DECODER_H_
+diff --git a/src/third_party/blink/renderer/platform/peerconnection/video_codec_factory.cc b/src/third_party/blink/renderer/platform/peerconnection/video_codec_factory.cc
+index e958c0b..9f31c77 100644
+--- a/src/third_party/blink/renderer/platform/peerconnection/video_codec_factory.cc
++++ b/src/third_party/blink/renderer/platform/peerconnection/video_codec_factory.cc
+@@ -14,6 +14,7 @@
+ #include "media/mojo/clients/mojo_video_encoder_metrics_provider.h"
+ #include "media/video/gpu_video_accelerator_factories.h"
+ #include "third_party/blink/public/platform/platform.h"
++#include "third_party/blink/renderer/platform/peerconnection/cn_tv_video_decoder.h"
+ #include "third_party/blink/renderer/platform/peerconnection/rtc_video_decoder_factory.h"
+ #include "third_party/blink/renderer/platform/peerconnection/rtc_video_encoder_factory.h"
+ #include "third_party/blink/renderer/platform/peerconnection/stats_collecting_decoder.h"
+@@ -191,6 +192,15 @@ class DecoderAdapter : public webrtc::VideoDecoderFactory {
+     std::unique_ptr<webrtc::VideoDecoder> software_decoder =
+         CreateDecoder(&software_decoder_factory_, env, format);
+ 
++    // chromium-native (patch 0108): the TV's decoder, with this one for what it can't take.
++    if (software_decoder && CnTvVideoDecoder::Supports(format)) {
++      return std::make_unique<StatsCollectingDecoder>(
++          format,
++          std::make_unique<CnTvVideoDecoder>(format,
++                                             std::move(software_decoder)),
++          stats_callback_);
++    }
++
+     std::unique_ptr<webrtc::VideoDecoder> hardware_decoder =
+         CreateDecoder(hardware_decoder_factory_.get(), env, format);
+ 
+diff --git a/src/third_party/blink/renderer/platform/peerconnection/webrtc_video_track_source.cc b/src/third_party/blink/renderer/platform/peerconnection/webrtc_video_track_source.cc
+index 90f9805..43c9a66 100644
+--- a/src/third_party/blink/renderer/platform/peerconnection/webrtc_video_track_source.cc
++++ b/src/third_party/blink/renderer/platform/peerconnection/webrtc_video_track_source.cc
+@@ -17,6 +17,7 @@
+ #include "media/base/media_switches.h"
+ #include "media/base/video_util.h"
+ #include "third_party/blink/public/common/features.h"
++#include "third_party/blink/renderer/platform/peerconnection/cn_tv_video_decoder.h"
+ #include "third_party/blink/renderer/platform/webrtc/convert_to_webrtc_video_frame_buffer.h"
+ #include "third_party/blink/renderer/platform/webrtc/webrtc_video_utils.h"
+ #include "third_party/webrtc/rtc_base/ref_counted_object.h"
+@@ -188,6 +189,9 @@ void WebRtcVideoTrackSource::OnFrameCaptured(
+       "media", "WebRtcVideoSource::OnFrameCaptured", "ts", frame->timestamp(),
+       "rt", frame->metadata().reference_time.value_or(base::TimeTicks()), "cbt",
+       frame->metadata().capture_begin_time.value_or(base::TimeTicks()));
++  if (CnTvVideoNeedPixels(frame.get())) {
++    return;  // chromium-native (patch 0108): software frames follow
++  }
+   if (!CanConvertToWebRtcVideoFrameBuffer(frame.get())) {
+     // Since connecting sources and sinks do not check the format, we need to
+     // just ignore formats that we can not handle.
+diff --git a/src/third_party/blink/renderer/platform/webrtc/webrtc_video_frame_adapter.cc b/src/third_party/blink/renderer/platform/webrtc/webrtc_video_frame_adapter.cc
+index 75de50e..41fd4cf 100644
+--- a/src/third_party/blink/renderer/platform/webrtc/webrtc_video_frame_adapter.cc
++++ b/src/third_party/blink/renderer/platform/webrtc/webrtc_video_frame_adapter.cc
+@@ -32,6 +32,7 @@
+ #include "third_party/blink/public/platform/platform.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/main_thread.h"
+ #include "third_party/blink/renderer/platform/scheduler/public/post_cross_thread_task.h"
++#include "third_party/blink/renderer/platform/peerconnection/cn_tv_video_decoder.h"
+ #include "third_party/blink/renderer/platform/webrtc/convert_to_webrtc_video_frame_buffer.h"
+ #include "third_party/blink/renderer/platform/wtf/cross_thread_functional.h"
+ #include "third_party/webrtc/rtc_base/ref_counted_object.h"
+@@ -489,6 +490,16 @@ WebRtcVideoFrameAdapter::GetOrCreateFrameBufferForSize(
+ 
+ WebRtcVideoFrameAdapter::AdaptedFrame WebRtcVideoFrameAdapter::AdaptBestFrame(
+     const ScaledBufferSize& size) const {
++  // chromium-native (patch 0108): the picture is on the TV's
++  // video plane only. Black until the decoder has gone over to software.
++  if (frame_->metadata().tracking_token) {
++    CnTvVideoNeedPixels(frame_.get());
++    return AdaptedFrame(
++        size, nullptr,
++        ConvertToWebRtcVideoFrameBuffer(
++            media::VideoFrame::CreateBlackFrame(size.natural_size),
++            shared_resources_));
++  }
+   double requested_scale_factor =
+       static_cast<double>(size.natural_size.width()) /
+       size.visible_rect.width();
